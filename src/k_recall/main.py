@@ -1,15 +1,17 @@
 """FastAPI application factory and read-only corpus routes."""
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Annotated
 
-from fastapi import APIRouter, Depends, FastAPI, Request, Response, status
+from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi.staticfiles import StaticFiles
 
 from k_recall.config import ConfigurationError, Settings, get_settings
 from k_recall.database import DatabaseResources, create_database_resources
+from k_recall.dependencies import SessionDependency
+from k_recall.routers import reader_router
+from k_recall.routers.reader import READER_HEADERS
 from k_recall.schemas import CorpusResponse, HealthResponse
 from k_recall.service import (
     StorageUnavailableError,
@@ -18,25 +20,11 @@ from k_recall.service import (
     check_health,
     read_published_corpus,
 )
+from k_recall.templating import STATIC_DIRECTORY
 
 __all__ = ["app", "create_app"]
 
 
-def _get_database_resources(request: Request) -> DatabaseResources:
-    resources = request.app.state.database_resources
-    if not isinstance(resources, DatabaseResources):
-        raise StorageUnavailableError("database configuration is unavailable")
-    return resources
-
-
-async def _get_session(
-    resources: Annotated[DatabaseResources, Depends(_get_database_resources)],
-) -> AsyncIterator[AsyncSession]:
-    async with resources.session() as session:
-        yield session
-
-
-SessionDependency = Annotated[AsyncSession, Depends(_get_session)]
 health_router = APIRouter(tags=["health"])
 corpus_router = APIRouter(prefix="/api", tags=["corpus"])
 
@@ -118,6 +106,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await resources.dispose()
 
     application = FastAPI(title="K-Recall", lifespan=lifespan)
+    application.mount(
+        "/static",
+        StaticFiles(directory=STATIC_DIRECTORY),
+        name="static",
+    )
+    application.include_router(reader_router)
     application.include_router(health_router)
     application.include_router(corpus_router)
     application.add_exception_handler(
@@ -131,9 +125,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _error_response(request: Request, status_code: int, detail: str) -> JSONResponse:
-    headers = (
-        {"Cache-Control": "no-store"} if request.url.path == "/api/corpus" else None
-    )
+    headers: dict[str, str] | None = None
+    if request.url.path == "/api/corpus":
+        headers = {"Cache-Control": "no-store"}
+    elif request.url.path == "/":
+        headers = READER_HEADERS
     return JSONResponse(
         status_code=status_code,
         content={"detail": detail},

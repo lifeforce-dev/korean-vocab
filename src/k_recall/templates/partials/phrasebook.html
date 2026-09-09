@@ -1,0 +1,55 @@
+{#
+Context:
+- revision: int for the rendered published revision.
+- corpus_snapshot: dict for local browser search.
+- groups_with_entries: list[tuple[Group, list[Entry]]] in corpus order.
+- entries_by_id: dict[str, Entry] used to render related entry links.
+- emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
+Rendered by GET / for full navigation and HTMX refreshes.
+#}
+{% from "components/entry.html" import render_entry %}
+<div id="phrasebook" class="phrasebook" data-revision="{{ revision }}">
+  <header class="bar">
+    <div class="bar-inner">
+      <div class="bar-controls">
+        <input id="search" class="search" type="search" aria-label="Search" placeholder="Search by sound, Hangul, or meaning" autocomplete="off">
+        <button
+          class="refresh-button"
+          type="button"
+          hx-get="{{ url_for('reader').path }}"
+          hx-target="#phrasebook"
+          hx-swap="outerHTML"
+          hx-indicator="#refresh-indicator"
+          hx-disabled-elt="this"
+          aria-describedby="refresh-status"
+        >
+          <span>Refresh words</span>
+          <span id="refresh-indicator" class="htmx-indicator">Refreshing...</span>
+        </button>
+      </div>
+      <div id="chips" class="chips" aria-label="Filter by group">
+        {% for group, entries in groups_with_entries %}
+          <button class="chip" type="button" aria-pressed="false" data-group="{{ group.id }}">
+            <span>{{ group.name }}</span><span class="chip-count">{{ entries | length }}</span>
+          </button>
+        {% endfor %}
+      </div>
+      <p id="refresh-status" class="refresh-status" role="status" aria-live="polite"></p>
+    </div>
+  </header>
+  <main id="phrasebook-list" class="list" aria-live="polite">
+    {% for group, entries in groups_with_entries %}
+      <section class="group" id="group-{{ group.id }}" data-group="{{ group.id }}">
+        <div class="group-head">
+          <h2 class="group-name">{{ group.name }}</h2>
+          <span class="group-count">{{ entries | length }}</span>
+          <p class="group-description">{{ group.description }}</p>
+        </div>
+        {% for entry in entries %}
+          {{ render_entry(entry, group, entries_by_id, emphasis_segments) }}
+        {% endfor %}
+      </section>
+    {% endfor %}
+  </main>
+  <script id="phrasebook-snapshot" type="application/json">{{ corpus_snapshot | tojson }}</script>
+</div>

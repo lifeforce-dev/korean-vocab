@@ -1,0 +1,57 @@
+{% macro render_emphasis(text, emphasis_segments) -%}
+  {%- for segment, is_emphasized in emphasis_segments(text) -%}
+    {%- if is_emphasized -%}<em>{{ segment }}</em>{%- else -%}{{ segment }}{%- endif -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+{% macro render_references(reference_ids, entries_by_id) -%}
+  {%- for reference_id in reference_ids -%}
+    {%- set target = entries_by_id.get(reference_id) -%}
+    {%- if target -%}
+      <a class="entry-link" href="#{{ target.id }}" lang="ko" title="{{ target.roman }}">{{ target.hangul }}</a>
+    {%- else -%}
+      {{ reference_id }}
+    {%- endif -%}
+    {%- if not loop.last %}, {% endif -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+{% macro render_entry(entry, group, entries_by_id, emphasis_segments) -%}
+<article class="entry" id="{{ entry.id }}" data-entry-id="{{ entry.id }}" data-group="{{ entry.group }}">
+  <div class="entry-head">
+    <h3 class="entry-hangul" lang="ko">{{ entry.hangul }}</h3>
+    <span class="entry-roman">{{ entry.roman }}</span>
+    {% if entry.unconfirmed is true %}<span class="entry-flag">best guess</span>{% endif %}
+    <span class="entry-group">{{ group.name }}</span>
+  </div>
+  <p class="entry-gloss">{{ entry.gloss }}</p>
+  <p class="entry-heard"><span class="entry-heard-label">heard as</span>{{ entry.heardAs | join(", ") }}</p>
+  <div class="usages">
+    {% for usage in entry.usages %}
+      <div class="usage">
+        <span class="usage-label">{{ usage.label }}</span>
+        <span class="usage-example" lang="ko">{{ usage.example }}</span>
+        <span class="usage-translation">{{ render_emphasis(usage.translation, emphasis_segments) }}</span>
+        <span class="usage-aside">{% if usage.aside is not none %}{{ render_emphasis(usage.aside, emphasis_segments) }}{% endif %}</span>
+      </div>
+    {% endfor %}
+  </div>
+  <div class="notes">
+    {% if entry.notes.breakdown is not none %}
+      <span class="note-label">breakdown</span><span class="note-text">{{ entry.notes.breakdown }}</span>
+    {% endif %}
+    {% if entry.notes.tone is not none %}
+      <span class="note-label">tone</span><span class="note-text">{{ entry.notes.tone }}</span>
+    {% endif %}
+    {% if entry.notes.related is not none %}
+      <span class="note-label">see also</span><span class="note-text">{{ render_references(entry.notes.related, entries_by_id) }}</span>
+    {% endif %}
+    {% if entry.notes.confusable is not none %}
+      <span class="note-label">confusable</span><span class="note-text">{{ render_references(entry.notes.confusable, entries_by_id) }}</span>
+    {% endif %}
+    {% if entry.notes.extra is not none %}
+      <p class="note-extra">{{ entry.notes.extra }}</p>
+    {% endif %}
+  </div>
+</article>
+{%- endmacro %}
