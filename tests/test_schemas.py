@@ -8,13 +8,105 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from pydantic import ValidationError
 
-from k_recall.schemas import CorpusDocument
+from k_recall.schemas import CorpusDocument, PublicationRequest, RestoreRequest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 type JsonObject = dict[str, object]
 type Mutation = Callable[[JsonObject], None]
+
+TEXT_PATHS: tuple[tuple[str | int, ...], ...] = (
+    ("groups", 0, "name"),
+    ("groups", 0, "description"),
+    ("entries", 0, "hangul"),
+    ("entries", 0, "roman"),
+    ("entries", 0, "gloss"),
+    ("entries", 0, "heardAs", 0),
+    ("entries", 0, "usages", 0, "label"),
+    ("entries", 0, "usages", 0, "example"),
+    ("entries", 0, "usages", 0, "translation"),
+    ("entries", 0, "usages", 0, "aside"),
+    ("entries", 0, "notes", "breakdown"),
+    ("entries", 0, "notes", "tone"),
+    ("entries", 0, "notes", "extra"),
+)
+
+
+def _set_text(value: object, path: tuple[str | int, ...], text: str) -> None:
+    parent: object = value
+    for part in path[:-1]:
+        if isinstance(part, int):
+            parent = cast("list[object]", parent)[part]
+        else:
+            parent = cast("JsonObject", parent)[part]
+    key = path[-1]
+    if isinstance(key, int):
+        cast("list[object]", parent)[key] = text
+    else:
+        cast("JsonObject", parent)[key] = text
+
+
+@pytest.mark.parametrize("path", TEXT_PATHS)
+def test_corpus_text_rejects_nul_at_the_field(
+    seed_value: JsonObject, path: tuple[str | int, ...]
+) -> None:
+    value = deepcopy(seed_value)
+    _set_text(value, path, "before\n\x00after\n")
+
+    with pytest.raises(ValidationError) as caught:
+        CorpusDocument.model_validate(value)
+
+    assert [error["loc"] for error in caught.value.errors()] == [path]
+
+
+def test_corpus_text_preserves_non_nul_characters(seed_value: JsonObject) -> None:
+    value = deepcopy(seed_value)
+    for path in TEXT_PATHS:
+        _set_text(value, path, " \ud55c\uae00\t\r\n\x01\x1f\x7f e\u0301 \n")
+
+    corpus = CorpusDocument.model_validate(value)
+
+    assert corpus.model_dump(mode="json", exclude_unset=True) == value
+
+
+@pytest.mark.parametrize("request_type", [PublicationRequest, RestoreRequest])
+@pytest.mark.parametrize("message", ["\x00", "before\x00after", "after\n\x00"])
+def test_revision_messages_reject_nul(
+    seed_value: JsonObject,
+    request_type: type[PublicationRequest] | type[RestoreRequest],
+    message: str,
+) -> None:
+    payload: JsonObject = {"expected_revision": 1, "message": message}
+    payload.update(
+        {"corpus": seed_value}
+        if request_type is PublicationRequest
+        else {"revision": 1}
+    )
+
+    with pytest.raises(ValidationError) as caught:
+        request_type.model_validate(payload)
+
+    assert [error["loc"] for error in caught.value.errors()] == [("message",)]
+
+
+@pytest.mark.parametrize("request_type", [PublicationRequest, RestoreRequest])
+@pytest.mark.parametrize("message", ["", " \ud55c\uae00\n\t\x01\x1f\x7f ", "m" * 500])
+def test_revision_messages_preserve_valid_values(
+    seed_value: JsonObject,
+    request_type: type[PublicationRequest] | type[RestoreRequest],
+    message: str,
+) -> None:
+    payload: JsonObject = {"expected_revision": 1, "message": message}
+    payload.update(
+        {"corpus": seed_value}
+        if request_type is PublicationRequest
+        else {"revision": 1}
+    )
+
+    result = request_type.model_validate(payload)
+
+    assert result.model_dump(mode="json", exclude_unset=True) == payload
 
 
 def _entries(value: JsonObject) -> list[JsonObject]:

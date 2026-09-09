@@ -31,9 +31,10 @@ __all__ = [
 MAX_TEXT_LENGTH = 10_000
 MAX_NESTED_ITEMS = 100
 MAX_REVISION = 2_147_483_647
+NO_NUL = StringConstraints(pattern=r"^[^\x00]*$")
 
 type RevisionId = Annotated[int, Field(gt=0, le=MAX_REVISION)]
-type PublicationMessage = Annotated[str, Field(max_length=500)]
+type PublicationMessage = Annotated[str, Field(max_length=500), NO_NUL]
 
 type Identifier = Annotated[
     str,
@@ -44,10 +45,13 @@ type Identifier = Annotated[
         strict=True,
     ),
 ]
-type Text = Annotated[str, StringConstraints(max_length=MAX_TEXT_LENGTH, strict=True)]
+type Text = Annotated[
+    str, StringConstraints(max_length=MAX_TEXT_LENGTH, strict=True), NO_NUL
+]
 type RequiredText = Annotated[
     str,
     StringConstraints(min_length=1, max_length=MAX_TEXT_LENGTH, strict=True),
+    NO_NUL,
 ]
 type RequiredTextList = Annotated[
     list[RequiredText], Field(min_length=1, max_length=MAX_NESTED_ITEMS)

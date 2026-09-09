@@ -4,7 +4,7 @@ import json
 from collections.abc import AsyncIterator
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 
 from k_recall.database import DatabaseResources
 from k_recall.repository import add_revision
@@ -97,6 +97,119 @@ async def test_invalid_batches_leave_head_and_history_unchanged(
     await _assert_single_revision(
         api_client, owner_headers, seeded_revision, seed_document
     )
+
+
+@pytest.mark.parametrize("endpoint", ["validate", "publish"])
+@pytest.mark.parametrize(
+    ("field", "location"),
+    [
+        ("gloss", ["corpus", "entries", 0, "gloss"]),
+        ("tone", ["corpus", "entries", 0, "notes", "tone"]),
+        ("heardAs", ["corpus", "entries", 0, "heardAs", 0]),
+        ("name", ["corpus", "groups", 0, "name"]),
+        ("message", ["message"]),
+    ],
+)
+async def test_nul_values_are_rejected_before_validate_or_publish(
+    api_client: AsyncClient,
+    owner_headers: dict[str, str],
+    owner_token: str,
+    seeded_revision: int,
+    seed_document: CorpusDocument,
+    endpoint: str,
+    field: str,
+    location: list[str | int],
+) -> None:
+    corpus = seed_document.model_dump(exclude_unset=True)
+    corpus["entries"][0]["gloss"] = "Changed valid corpus for a real insert"
+    payload: dict[str, object] = {
+        "expected_revision": seeded_revision,
+        "corpus": corpus,
+        "message": "test",
+    }
+    invalid_text = "nul-secret-value\x00"
+    match field:
+        case "gloss":
+            corpus["entries"][0]["gloss"] = invalid_text
+        case "tone":
+            corpus["entries"][0]["notes"]["tone"] = invalid_text
+        case "heardAs":
+            corpus["entries"][0]["heardAs"][0] = invalid_text
+        case "name":
+            corpus["groups"][0]["name"] = invalid_text
+        case "message":
+            payload["message"] = invalid_text
+        case _:
+            pytest.fail("unknown NUL field fixture")
+    history = await api_client.get("/api/publishing/revisions", headers=owner_headers)
+
+    response = await api_client.post(
+        f"/api/publishing/{endpoint}", headers=owner_headers, json=payload
+    )
+
+    _assert_sanitized_field_error(response, location, owner_token)
+    await _assert_single_revision(
+        api_client, owner_headers, seeded_revision, seed_document
+    )
+    assert (
+        await api_client.get("/api/publishing/revisions", headers=owner_headers)
+    ).json() == history.json()
+
+
+@pytest.mark.parametrize("has_changed_content", [False, True])
+async def test_restore_rejects_nul_message_before_noop_or_insert(
+    api_client: AsyncClient,
+    owner_headers: dict[str, str],
+    owner_token: str,
+    seeded_revision: int,
+    seed_document: CorpusDocument,
+    has_changed_content: bool,
+) -> None:
+    current_revision = seeded_revision
+    if has_changed_content:
+        corpus = seed_document.model_dump(exclude_unset=True)
+        corpus["entries"][0]["gloss"] = "Changed before restoring"
+        changed = await api_client.post(
+            "/api/publishing/publish",
+            headers=owner_headers,
+            json={
+                "expected_revision": seeded_revision,
+                "corpus": corpus,
+                "message": "valid edit",
+            },
+        )
+        assert changed.status_code == 201
+        current_revision = changed.json()["revision"]
+    current = await api_client.get("/api/corpus")
+    history = await api_client.get("/api/publishing/revisions", headers=owner_headers)
+
+    response = await api_client.post(
+        "/api/publishing/restore",
+        headers=owner_headers,
+        json={
+            "expected_revision": current_revision,
+            "revision": seeded_revision,
+            "message": "nul-secret-value\x00",
+        },
+    )
+
+    _assert_sanitized_field_error(response, ["message"], owner_token)
+    assert (await api_client.get("/api/corpus")).json() == current.json()
+    assert (
+        await api_client.get("/api/publishing/revisions", headers=owner_headers)
+    ).json() == history.json()
+
+
+def _assert_sanitized_field_error(
+    response: Response, location: list[str | int], owner_token: str
+) -> None:
+    assert response.status_code == 422
+    details = response.json()["detail"]
+    assert len(details) == 1
+    assert details[0]["loc"] == location
+    assert set(details[0]) == {"loc", "type", "msg"}
+    assert "nul-secret-value" not in response.text
+    assert owner_token not in response.text
 
 
 @pytest.mark.parametrize("endpoint", ["validate", "publish", "restore"])
