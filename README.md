@@ -21,10 +21,12 @@ k-recall seed
 uvicorn k_recall.main:app
 ```
 
-Open `http://127.0.0.1:8000/healthz` to check database and migration readiness.
-Read the stored document at `http://127.0.0.1:8000/api/corpus`. Corpus responses
-use `Cache-Control: no-store`. An empty migrated database returns 503 from the
-corpus endpoint until `k-recall seed` runs.
+Open `http://127.0.0.1:8000/` to browse the phrasebook. The page searches the
+current published revision locally while you type. Use **Refresh words** to read
+a newer published revision without reloading the page. Open `/healthz` to check
+database and migration readiness, or `/api/corpus` to read the stored document.
+Corpus and reader responses use `Cache-Control: no-store`. An empty migrated
+database returns 503 until `k-recall seed` runs.
 
 The generated `.env` and `.local` files are ignored and use owner-only file
 permissions. `k-recall-local init` leaves the cluster running and is safe to
@@ -51,9 +53,16 @@ the test database is exactly `k_recall_test`.
 
 ```sh
 source .venv/bin/activate
+npm install
 ruff check .
 ruff format --check .
 pyright
 pytest
 alembic check
+npm test
+npm run lint:css
+pre-commit run --all-files
 ```
+
+The browser tests use the installed Google Chrome release through Playwright.
+They start the real application against the guarded `k_recall_test` database.

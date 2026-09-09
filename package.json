@@ -3,7 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "lint:css": "stylelint \"src/k_recall/static/css/**/*.css\"",
     "test": "node --test tests/js/*.test.mjs"
+  },
+  "lint-staged": {
+    "src/k_recall/static/css/**/*.css": "stylelint"
   },
   "devDependencies": {
     "htmx.org": "2.0.10",

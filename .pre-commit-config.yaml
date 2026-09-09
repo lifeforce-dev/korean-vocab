@@ -5,3 +5,10 @@ repos:
       - id: ruff-check
         args: [--fix]
       - id: ruff-format
+  - repo: local
+    hooks:
+      - id: lint-staged
+        name: lint-staged CSS checks
+        entry: npx --no-install lint-staged
+        language: system
+        pass_filenames: false
