@@ -678,6 +678,96 @@ def test_malformed_oversized_and_destructive_draft_fields_are_local_failures(
     assert draft.read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"expected_revision":' + b"9" * 5_000 + b',"corpus":{},"message":""}',
+        b'{"expected_revision":1,"corpus":'
+        + b"[" * 10_000
+        + b"0"
+        + b"]" * 10_000
+        + b',"message":""}',
+    ],
+    ids=["large-integer", "deep-nesting"],
+)
+def test_json_resource_limits_are_sanitized_local_failures(
+    invoke: Invoke, tmp_path: Path, content: bytes
+) -> None:
+    draft = tmp_path / "invalid.json"
+    draft.write_bytes(content)
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(500, request=request)
+
+    status, output, error = invoke(
+        ["validate", str(draft)], httpx.MockTransport(handler)
+    )
+
+    assert len(content) < 2 * 1024 * 1024
+    assert (status, output, requests) == (2, "", 0)
+    assert error == "draft is not valid UTF-8 JSON\n"
+    assert draft.read_bytes() == content
+
+
+@pytest.mark.parametrize(
+    ("response_status", "content", "expected_status", "expected_error"),
+    [
+        (
+            409,
+            b'{"current_revision":' + b"9" * 5_000 + b"}",
+            5,
+            "revision conflict; fetch to a new file and reconcile\n",
+        ),
+        (
+            422,
+            b'{"detail":' + b"[" * 10_000 + b"0" + b"]" * 10_000 + b"}",
+            4,
+            "server validation failed\n",
+        ),
+    ],
+    ids=["conflict-large-integer", "validation-deep-nesting"],
+)
+def test_json_resource_limits_in_http_errors_keep_documented_status(
+    invoke: Invoke,
+    seeded_revision: int,
+    seed_document: CorpusDocument,
+    tmp_path: Path,
+    response_status: int,
+    content: bytes,
+    expected_status: int,
+    expected_error: str,
+) -> None:
+    draft = tmp_path / "draft.json"
+    original = _write_draft(draft, seeded_revision, seed_document)
+    requests = 0
+
+    def response(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(
+            response_status,
+            content=content,
+            headers={"Content-Type": "application/json"},
+            request=request,
+        )
+
+    status, output, error = invoke(
+        ["validate", str(draft)], httpx.MockTransport(response)
+    )
+
+    assert len(content) < 2 * 1024 * 1024
+    assert (status, output, error, requests) == (
+        expected_status,
+        "",
+        expected_error,
+        1,
+    )
+    assert draft.read_bytes() == original
+
+
 def test_fetch_needs_no_token_and_rejects_out_of_range_server_revision(
     monkeypatch: pytest.MonkeyPatch,
     seed_document: CorpusDocument,

@@ -215,7 +215,7 @@ def _read_draft(path: Path) -> tuple[PublicationRequest, bytes]:
         raise ClientError("draft exceeds 2 MiB", 2)
     try:
         loaded: object = json.loads(original)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
         raise ClientError("draft is not valid UTF-8 JSON", 2) from error
     if not isinstance(loaded, dict):
         raise ClientError("draft validation failed at body", 4)
@@ -316,7 +316,7 @@ def _http_error(response: httpx.Response) -> ClientError:
 def _response_json(response: httpx.Response) -> dict[str, object] | None:
     try:
         value: object = response.json()
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return cast("dict[str, object]", value) if isinstance(value, dict) else None
 
