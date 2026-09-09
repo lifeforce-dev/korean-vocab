@@ -1,0 +1,63 @@
+"""SQLAlchemy queries for corpus revision storage."""
+
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from k_recall.models import ContentRevision, PublishedState
+
+__all__ = [
+    "EXPECTED_ALEMBIC_REVISION",
+    "add_revision",
+    "get_published_revision",
+    "is_schema_current",
+    "lock_published_state",
+]
+
+EXPECTED_ALEMBIC_REVISION = "0001"
+
+
+async def lock_published_state(session: AsyncSession) -> PublishedState:
+    """Lock and return the singleton head for an atomic write decision."""
+    statement = select(PublishedState).where(PublishedState.id == 1).with_for_update()
+    return (await session.execute(statement)).scalar_one()
+
+
+async def add_revision(
+    session: AsyncSession,
+    *,
+    schema_version: int,
+    corpus: dict[str, object],
+    message: str,
+) -> ContentRevision:
+    """Stage a revision insert without committing its transaction."""
+    revision = ContentRevision(
+        schema_version=schema_version,
+        corpus=corpus,
+        message=message,
+        restored_from_id=None,
+    )
+    session.add(revision)
+    await session.flush()
+    return revision
+
+
+async def get_published_revision(session: AsyncSession) -> ContentRevision | None:
+    """Read the published head and corpus in one query."""
+    statement = (
+        select(ContentRevision)
+        .join(PublishedState, PublishedState.revision_id == ContentRevision.id)
+        .where(PublishedState.id == 1)
+    )
+    return (await session.execute(statement)).scalar_one_or_none()
+
+
+async def is_schema_current(session: AsyncSession) -> bool:
+    """Check required tables and the exact expected Alembic revision."""
+    tables = await session.execute(
+        text("SELECT to_regclass('content_revision'), to_regclass('published_state')")
+    )
+    content_table, state_table = tables.one()
+    if content_table is None or state_table is None:
+        return False
+    revision = await session.execute(text("SELECT version_num FROM alembic_version"))
+    return revision.scalar_one_or_none() == EXPECTED_ALEMBIC_REVISION

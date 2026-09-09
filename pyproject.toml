@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools~=84.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "k-recall"
+version = "0.1.0"
+description = "A Korean phrasebook backed by PostgreSQL"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "alembic~=1.19.2",
+    "asyncpg~=0.31.0",
+    "fastapi~=0.141.1",
+    "psycopg2-binary~=2.9.12",
+    "pydantic~=2.13.5",
+    "pydantic-settings~=2.15.0",
+    "SQLAlchemy[asyncio]~=2.0.52",
+    "uvicorn~=0.52.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "build~=1.6.0",
+    "httpx~=0.28.1",
+    "pre-commit~=4.6.2",
+    "pyright~=1.1.411",
+    "pytest~=9.1.1",
+    "pytest-asyncio~=1.4.0",
+    "ruff~=0.16.6",
+]
+
+[project.scripts]
+k-recall = "k_recall.cli:main"
+k-recall-local = "k_recall.local:main"
+
+[tool.setuptools.package-data]
+k_recall = ["seed.json"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
+
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "SIM", "TCH", "RUF"]
