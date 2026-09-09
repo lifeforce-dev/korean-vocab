@@ -1,8 +1,8 @@
 # K-Recall
 
 K-Recall stores a versioned Korean phrasebook in PostgreSQL and exposes the
-published corpus through a typed FastAPI endpoint. The current foundation is
-read-only over HTTP. Owner authentication and publishing commands are pending.
+published corpus through a typed FastAPI endpoint. Public readers need no account.
+The owner can validate, publish, inspect history, and restore through the JSON API.
 
 ## Local setup
 
@@ -18,7 +18,7 @@ python -m pip install -e '.[dev]'
 k-recall-local init
 alembic upgrade head
 k-recall seed
-uvicorn k_recall.main:app
+uvicorn k_recall.main:app --workers 1 --no-proxy-headers --no-access-log
 ```
 
 Open `http://127.0.0.1:8000/` to browse the phrasebook. The page searches the
@@ -45,6 +45,72 @@ port for every later command for that cluster.
 k-recall-local init --port 55433
 ```
 
+## Owner credentials and API
+
+After local initialization, run `k-recall-local credentials` from the project
+directory. It generates a token from 32 random bytes and writes the client token
+and `http://127.0.0.1:8000` to ignored `.local/publish.env`. It appends only
+`PUBLISH_TOKEN_SHA256` to `.env`, preserving existing database settings and bytes.
+Both files have mode 0600 before any new secret is written. The command never
+prints the token. Restart the application to load the server digest.
+
+Repeating the command verifies the existing pair without changing it. Missing,
+malformed, duplicate, or mismatched credentials require explicit repair. The
+command refuses symlinks and never silently rotates credentials. For an explicit
+local rotation, stop the app, remove only `PUBLISH_TOKEN_SHA256` from `.env`, remove
+`.local/publish.env`, run the credentials command, and restart. Preserve the
+database settings. On a hosted service, generate a fresh random token with at least
+32 bytes of entropy, replace the configured digest and client token through their
+secret stores, and restart the service.
+
+Clients send `Authorization: Bearer TOKEN`, with the token read from their
+protected configuration. Never put it in a URL, a draft, source code, browser
+storage, or a command argument. Write requests require `Content-Type:
+application/json`; cross-origin browser writes are rejected and no permissive
+CORS is enabled. The server stores only a `SecretStr` digest. Missing or invalid
+server configuration returns 503; missing or incorrect client credentials return
+401 with `WWW-Authenticate: Bearer`.
+
+| Method and path | Request and response |
+| --- | --- |
+| `POST /api/publishing/validate` | `expected_revision`, `corpus`, `message`, optional `allow_deletions` defaulting to false. Checks the entire batch without writing. |
+| `POST /api/publishing/publish` | Same request. Publishes one immutable revision when content changes. |
+| `GET /api/publishing/revisions` | Metadata in `revisions`, newest first. `limit` defaults to 20 and is at most 100; `before_id` is exclusive. |
+| `GET /api/publishing/revisions/{id}` | Metadata plus the stored `corpus`. Owner authentication is required even for historical content. |
+| `POST /api/publishing/restore` | `expected_revision`, historical `revision`, and `message`. Validates historical content and appends a revision with `restored_from_id`. |
+
+Read the base revision and full corpus from public `GET /api/corpus` before editing.
+The request schemas are defined in `src/k_recall/schemas.py`. Revision IDs are
+positive integers at most 2147483647; messages are strict strings of at most 500
+characters. Bodies are limited to 2 MiB, including uploads without Content-Length.
+Strings, optional-field absence, and array ordering are preserved.
+
+Validate, publish, and restore return `revision`, `added`, `updated`, `deleted`,
+and `unchanged`. Counts combine group and entry changes by stable ID. Reordering
+groups or entries creates a revision even when these counts are zero. Identical
+content returns `unchanged: true` without adding history, regardless of the message.
+Successful validation and unchanged writes return 200; changed writes return 201.
+
+Deleting groups or entries requires `allow_deletions: true`. An explicit restore
+authorizes the deletions needed to reproduce the historical content. Stale writes
+return 409 with `current_revision`, including when content is identical. Reconcile
+the edit against that revision before sending another write. Missing historical
+revisions return 404, unsupported or invalid historical content returns 409,
+schema errors return 422, oversized bodies return 413, and wrong media types
+return 415. Database failures return a sanitized 503 and roll back the transaction.
+All owner API responses use `Cache-Control: no-store` and a restrictive CSP.
+The next public page, HTMX refresh, or corpus request sees each committed change.
+
+Run one web process with `--no-proxy-headers --no-access-log`, as shown above.
+The auth limiter uses the actual transport peer, and raw query strings must not
+be copied into access logs. There is no trusted proxy configuration. If deploying
+behind a proxy, its connections share a peer limit until explicit proxy trust is
+configured and verified. The limiter permits at most 20 failed attempts per peer
+and 1000 globally in a sliding 60-second window, with at most 1000 retained peers.
+Success clears that peer's failures; global failures remain until they expire.
+Exhaustion returns 429 with `Retry-After`, including for valid credentials until
+the window permits another attempt. A process restart clears the in-memory limits.
+
 ## Checks
 
 Tests require the generated `DATABASE_URL` and `TEST_DATABASE_URL`. They refuse
@@ -57,7 +123,7 @@ npm install
 ruff check .
 ruff format --check .
 pyright
-pytest
+pytest --tb=short
 alembic check
 npm test
 npm run lint:css

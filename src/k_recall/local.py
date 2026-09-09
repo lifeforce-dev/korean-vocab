@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import secrets
 import shutil
@@ -10,14 +11,23 @@ import stat
 import subprocess
 import sys
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import Final, cast
 
 import psycopg2
+from dotenv.parser import parse_stream
 from psycopg2 import sql
 from sqlalchemy import URL
 
-__all__ = ["LocalDatabaseError", "LocalDatabaseManager", "main"]
+from k_recall.auth import token_digest
+
+__all__ = [
+    "LocalDatabaseError",
+    "LocalDatabaseManager",
+    "create_owner_credentials",
+    "main",
+]
 
 POSTGRES_MAJOR: Final = 16
 DEFAULT_PORT: Final = 55_432
@@ -380,16 +390,133 @@ class LocalDatabaseManager:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="k-recall-local")
-    parser.add_argument("command", choices=("init", "start", "status", "stop"))
+    parser.add_argument(
+        "command", choices=("init", "start", "status", "stop", "credentials")
+    )
     parser.add_argument("--data-dir", type=Path, default=Path(".local/postgres"))
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     return parser
+
+
+def create_owner_credentials(project_root: Path) -> None:
+    """Create a protected local token/digest pair once, preserving database settings."""
+    root = project_root.resolve()
+    local_dir = root / ".local"
+    client_file = local_dir / "publish.env"
+    env_file = root / ".env"
+    for path in (local_dir, client_file, env_file):
+        if path.is_symlink():
+            raise LocalDatabaseError("credential paths must not use symlinks")
+    if not env_file.is_file():
+        raise LocalDatabaseError("run k-recall-local init before creating credentials")
+    try:
+        local_dir.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(env_file, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "r+b") as server:
+            _protect_credential_file(server.fileno())
+            existing = server.read()
+            server_values = _credential_values(
+                existing, frozenset({"PUBLISH_TOKEN_SHA256"})
+            )
+            if client_file.exists() or server_values:
+                _validate_credential_pair(client_file, server_values)
+                return
+
+            token = secrets.token_urlsafe(32)
+            client_descriptor = os.open(
+                client_file, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(client_descriptor, "wb") as client:
+                _protect_credential_file(client.fileno())
+                client.write(
+                    f"KRECALL_URL=http://127.0.0.1:8000\nKRECALL_TOKEN={token}\n".encode(
+                        "ascii"
+                    )
+                )
+                client.flush()
+                os.fsync(client.fileno())
+            separator = b"" if not existing or existing.endswith(b"\n") else b"\n"
+            server.write(
+                separator
+                + f"PUBLISH_TOKEN_SHA256={token_digest(token)}\n".encode("ascii")
+            )
+            server.flush()
+            os.fsync(server.fileno())
+    except (OSError, UnicodeError) as error:
+        raise LocalDatabaseError(
+            "credential files could not be read or written; "
+            "inspect .env and .local/publish.env"
+        ) from error
+
+
+def _protect_credential_file(descriptor: int) -> None:
+    metadata = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or metadata.st_uid != os.getuid()
+    ):
+        raise LocalDatabaseError(
+            "credential paths must be regular files owned only by the current user"
+        )
+    os.fchmod(descriptor, 0o600)
+
+
+def _credential_values(content: bytes, names: frozenset[str]) -> dict[str, str | None]:
+    values: dict[str, str | None] = {}
+    for binding in parse_stream(StringIO(content.decode("utf-8"))):
+        if binding.error:
+            raise LocalDatabaseError(
+                "credential environment files must contain valid dotenv settings"
+            )
+        if binding.key in names:
+            if binding.key in values:
+                raise LocalDatabaseError(
+                    "duplicate credential settings; inspect .env and .local/publish.env"
+                )
+            values[binding.key] = binding.value
+    return values
+
+
+def _validate_credential_pair(
+    client_file: Path, server_values: dict[str, str | None]
+) -> None:
+    failure = (
+        "credential pair is incomplete or inconsistent; inspect .env and "
+        ".local/publish.env before explicit rotation"
+    )
+    if not client_file.is_file() or "PUBLISH_TOKEN_SHA256" not in server_values:
+        raise LocalDatabaseError(failure)
+    descriptor = os.open(client_file, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as client:
+        _protect_credential_file(client.fileno())
+        client_values = _credential_values(
+            client.read(), frozenset({"KRECALL_URL", "KRECALL_TOKEN"})
+        )
+    token = client_values.get("KRECALL_TOKEN")
+    digest = server_values.get("PUBLISH_TOKEN_SHA256")
+    if (
+        token is None
+        or re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is None
+        or digest is None
+        or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None
+        or client_values.get("KRECALL_URL") != "http://127.0.0.1:8000"
+        or not secrets.compare_digest(token_digest(token), digest.lower())
+    ):
+        raise LocalDatabaseError(failure)
 
 
 def main() -> int:
     """Run a guarded local PostgreSQL lifecycle command."""
     arguments = _parser().parse_args()
     try:
+        if arguments.command == "credentials":
+            create_owner_credentials(Path.cwd())
+            sys.stdout.write(
+                "Owner credentials are ready in .local/publish.env; "
+                "restart the application to load the server digest.\n"
+            )
+            return 0
         manager = LocalDatabaseManager(Path.cwd(), arguments.data_dir, arguments.port)
         if arguments.command == "init":
             manager.init()

@@ -1,18 +1,27 @@
 """Safety tests for database URLs and local cluster ownership."""
 
 import json
+import os
 import socket
+import stat
+import subprocess
 from pathlib import Path
 
 import pytest
+from dotenv import dotenv_values
 
+from k_recall.auth import token_digest
 from k_recall.config import (
     ConfigurationError,
     as_async_url,
     as_sync_url,
     validate_test_database_url,
 )
-from k_recall.local import LocalDatabaseError, LocalDatabaseManager
+from k_recall.local import (
+    LocalDatabaseError,
+    LocalDatabaseManager,
+    create_owner_credentials,
+)
 
 DEV_URL = "postgresql://k_recall:secret@127.0.0.1:55432/k_recall_dev"
 TEST_URL = "postgresql://k_recall:secret@127.0.0.1:55432/k_recall_test"
@@ -275,3 +284,152 @@ def _interrupt_initdb(
         patch.setattr(LocalDatabaseManager, "_run", staticmethod(fail_initdb))
         with pytest.raises(LocalDatabaseError, match="partial state was retained"):
             manager.init()
+
+
+def test_credentials_command_preserves_settings_and_never_prints_secrets(
+    tmp_path: Path,
+) -> None:
+    env_file = tmp_path / ".env"
+    original = (
+        b"# Keep database options exactly.\r\n"
+        b"DATABASE_URL=retained\r\nCUSTOM='two words'"
+    )
+    env_file.write_bytes(original)
+    result = subprocess.run(
+        ["k-recall-local", "credentials"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    client_file = tmp_path / ".local/publish.env"
+    client_values = dotenv_values(client_file)
+    token = client_values["KRECALL_TOKEN"]
+    assert token is not None
+    assert len(token) == 43
+    digest = token_digest(token)
+    assert client_values["KRECALL_URL"] == "http://127.0.0.1:8000"
+    assert (
+        env_file.read_bytes()
+        == original + f"\nPUBLISH_TOKEN_SHA256={digest}\n".encode("ascii")
+    )
+    assert token not in result.stdout + result.stderr
+    assert digest not in result.stdout + result.stderr
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(client_file.stat().st_mode) == 0o600
+    saved = (env_file.read_bytes(), client_file.read_bytes())
+    create_owner_credentials(tmp_path)
+    assert (env_file.read_bytes(), client_file.read_bytes()) == saved
+
+
+def test_credential_file_is_private_before_first_secret_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_bytes(b"DATABASE_URL=retained\n")
+    real_open = os.open
+    opened: list[tuple[int, int]] = []
+
+    def observe_open(path: Path, flags: int, mode: int = 0o777) -> int:
+        descriptor = real_open(path, flags, mode)
+        if path.name == "publish.env":
+            metadata = os.fstat(descriptor)
+            opened.append((stat.S_IMODE(metadata.st_mode), metadata.st_size))
+        return descriptor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", observe_open)
+        create_owner_credentials(tmp_path)
+    assert opened == [(0o600, 0)]
+
+
+@pytest.mark.parametrize("target", [".local", ".local/publish.env", ".env"])
+def test_credentials_reject_symlink_destinations_without_modifying_targets(
+    tmp_path: Path, target: str
+) -> None:
+    retained = tmp_path / "retained"
+    retained.write_bytes(b"untouched")
+    destination = tmp_path / target
+    destination.parent.mkdir(exist_ok=True)
+    destination.symlink_to(retained)
+    if target != ".env":
+        (tmp_path / ".env").write_bytes(b"DATABASE_URL=retained\n")
+    with pytest.raises(LocalDatabaseError, match="symlinks"):
+        create_owner_credentials(tmp_path)
+    assert retained.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing_client",
+        "missing_digest",
+        "wrong_digest",
+        "invalid_token",
+        "duplicate_digest",
+        "duplicate_token",
+        "unsafe_url",
+    ],
+)
+def test_credentials_refuse_partial_or_mismatched_pairs_without_rotation(
+    tmp_path: Path, failure: str
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"DATABASE_URL=retained\n")
+    create_owner_credentials(tmp_path)
+    client_file = tmp_path / ".local/publish.env"
+    server = env_file.read_bytes()
+    client = client_file.read_bytes()
+    if failure == "missing_client":
+        client_file.unlink()
+    elif failure == "missing_digest":
+        env_file.write_bytes(b"DATABASE_URL=retained\n")
+    elif failure == "wrong_digest":
+        env_file.write_bytes(b"PUBLISH_TOKEN_SHA256=" + b"a" * 64 + b"\n")
+    elif failure == "invalid_token":
+        client_file.write_bytes(
+            b"KRECALL_TOKEN=invalid\nKRECALL_URL=http://127.0.0.1:8000\n"
+        )
+    elif failure == "duplicate_digest":
+        env_file.write_bytes(server + server)
+    elif failure == "duplicate_token":
+        client_file.write_bytes(client + client)
+    else:
+        client_file.write_bytes(
+            client.replace(b"http://127.0.0.1:8000", b"http://other.example")
+        )
+    saved = (
+        env_file.read_bytes(),
+        client_file.read_bytes() if client_file.exists() else None,
+    )
+    with pytest.raises(
+        LocalDatabaseError, match=r"inspect \.env and \.local/publish\.env"
+    ) as caught:
+        create_owner_credentials(tmp_path)
+    assert (
+        env_file.read_bytes(),
+        client_file.read_bytes() if client_file.exists() else None,
+    ) == saved
+    assert "KRECALL_TOKEN=" not in str(caught.value)
+
+
+def test_interrupted_credentials_require_explicit_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"DATABASE_URL=retained\n")
+
+    def fail_sync(descriptor: int) -> None:
+        raise OSError("private-filesystem-detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(LocalDatabaseError) as caught:
+            create_owner_credentials(tmp_path)
+    assert "private-filesystem-detail" not in str(caught.value)
+    client_file = tmp_path / ".local/publish.env"
+    retained = client_file.read_bytes()
+    assert env_file.read_bytes() == b"DATABASE_URL=retained\n"
+    with pytest.raises(LocalDatabaseError, match="incomplete or inconsistent"):
+        create_owner_credentials(tmp_path)
+    assert client_file.read_bytes() == retained
