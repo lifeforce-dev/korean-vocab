@@ -469,12 +469,15 @@ def _credential_values(content: bytes, names: frozenset[str]) -> dict[str, str |
             raise LocalDatabaseError(
                 "credential environment files must contain valid dotenv settings"
             )
-        if binding.key in names:
-            if binding.key in values:
+        name = binding.key
+        if name is not None and name.lower() == "publish_token_sha256":
+            name = "PUBLISH_TOKEN_SHA256"
+        if name in names:
+            if name in values:
                 raise LocalDatabaseError(
                     "duplicate credential settings; inspect .env and .local/publish.env"
                 )
-            values[binding.key] = binding.value
+            values[name] = binding.value
     return values
 
 

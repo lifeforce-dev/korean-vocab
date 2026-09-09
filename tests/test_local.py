@@ -9,10 +9,12 @@ from pathlib import Path
 
 import pytest
 from dotenv import dotenv_values
+from pydantic import SecretStr
 
 from k_recall.auth import token_digest
 from k_recall.config import (
     ConfigurationError,
+    Settings,
     as_async_url,
     as_sync_url,
     validate_test_database_url,
@@ -411,6 +413,102 @@ def test_credentials_refuse_partial_or_mismatched_pairs_without_rotation(
         client_file.read_bytes() if client_file.exists() else None,
     ) == saved
     assert "KRECALL_TOKEN=" not in str(caught.value)
+
+
+@pytest.fixture
+def credential_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    for name in tuple(os.environ):
+        if name.lower() == "publish_token_sha256":
+            monkeypatch.delenv(name)
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "server_key",
+    ["PUBLISH_TOKEN_SHA256", "publish_token_sha256", "Publish_Token_Sha256"],
+)
+@pytest.mark.parametrize("value_kind", ["valid", "invalid", "empty", "bare"])
+def test_credentials_refuse_case_variant_server_only_settings(
+    credential_project: Path, owner_token: str, server_key: str, value_kind: str
+) -> None:
+    digest = {
+        "valid": token_digest(owner_token),
+        "invalid": "invalid-digest",
+        "empty": "",
+        "bare": None,
+    }[value_kind]
+    setting = server_key if digest is None else f"{server_key}={digest}"
+    original = f"DATABASE_URL=retained\r\n{setting}\r\n".encode("ascii")
+    env_file = credential_project / ".env"
+    env_file.write_bytes(original)
+    expected = None if digest is None else SecretStr(digest)
+    assert Settings().publish_token_sha256 == expected
+
+    with pytest.raises(LocalDatabaseError, match="incomplete or inconsistent"):
+        create_owner_credentials(credential_project)
+
+    assert Settings().publish_token_sha256 == expected
+    assert env_file.read_bytes() == original
+    assert not (credential_project / ".local/publish.env").exists()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("server_key", ["publish_token_sha256", "Publish_Token_Sha256"])
+@pytest.mark.parametrize("has_matching_digest", [False, True])
+def test_credentials_preserve_case_variant_pairs(
+    credential_project: Path, server_key: str, has_matching_digest: bool
+) -> None:
+    env_file = credential_project / ".env"
+    env_file.write_bytes(b"DATABASE_URL=retained\n")
+    create_owner_credentials(credential_project)
+    client_file = credential_project / ".local/publish.env"
+    token = dotenv_values(client_file)["KRECALL_TOKEN"]
+    assert token is not None
+    digest = token_digest(token) if has_matching_digest else "0" * 64
+    server = f"DATABASE_URL=retained\n{server_key}={digest}\n".encode("ascii")
+    env_file.write_bytes(server)
+    client = client_file.read_bytes()
+    expected = SecretStr(digest)
+    assert Settings().publish_token_sha256 == expected
+
+    if has_matching_digest:
+        create_owner_credentials(credential_project)
+    else:
+        with pytest.raises(LocalDatabaseError, match="incomplete or inconsistent"):
+            create_owner_credentials(credential_project)
+
+    assert Settings().publish_token_sha256 == expected
+    assert env_file.read_bytes() == server
+    assert client_file.read_bytes() == client
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(client_file.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("server_key", ["publish_token_sha256", "Publish_Token_Sha256"])
+@pytest.mark.parametrize("has_matching_digest", [False, True])
+def test_credentials_refuse_case_variant_duplicate_server_keys(
+    credential_project: Path, server_key: str, has_matching_digest: bool
+) -> None:
+    env_file = credential_project / ".env"
+    env_file.write_bytes(b"DATABASE_URL=retained\n")
+    create_owner_credentials(credential_project)
+    client_file = credential_project / ".local/publish.env"
+    digest = dotenv_values(env_file)["PUBLISH_TOKEN_SHA256"]
+    duplicate_digest = digest if has_matching_digest else "0" * 64
+    server = env_file.read_bytes() + f"{server_key}={duplicate_digest}\n".encode(
+        "ascii"
+    )
+    env_file.write_bytes(server)
+    client = client_file.read_bytes()
+
+    with pytest.raises(LocalDatabaseError, match="duplicate credential settings"):
+        create_owner_credentials(credential_project)
+
+    assert env_file.read_bytes() == server
+    assert client_file.read_bytes() == client
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(client_file.stat().st_mode) == 0o600
 
 
 def test_interrupted_credentials_require_explicit_repair(
