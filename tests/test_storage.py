@@ -5,7 +5,7 @@ import socket
 import subprocess
 
 import pytest
-from sqlalchemy import create_engine, func, make_url, select
+from sqlalchemy import create_engine, func, make_url, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -100,11 +100,19 @@ async def test_seed_failure_rolls_back_revision_and_head(
 async def test_standard_sslmode_disable_connects_through_asyncpg(
     test_settings: Settings,
 ) -> None:
-    database_url = f"{test_settings.database_url}?sslmode=disable"
+    application_name = "k-recall-async-test"
+    database_url = _database_url_with_options(
+        test_settings,
+        sslmode="disable",
+        application_name=application_name,
+    )
     resources = create_database_resources(Settings(database_url=database_url))
     try:
         async with resources.session_factory() as session:
-            assert await session.scalar(select(1)) == 1
+            configured_name = await session.scalar(
+                text("SELECT current_setting('application_name')")
+            )
+            assert configured_name == application_name
     finally:
         await resources.dispose()
 
@@ -112,15 +120,25 @@ async def test_standard_sslmode_disable_connects_through_asyncpg(
 def test_explicit_asyncpg_ssl_disable_connects_through_psycopg2(
     test_settings: Settings,
 ) -> None:
+    application_name = "k-recall-sync-test"
     explicit_async_url = (
-        make_url(str(test_settings.database_url))
-        .set(drivername="postgresql+asyncpg", query={"ssl": "disable"})
+        make_url(
+            _database_url_with_options(
+                test_settings,
+                ssl="disable",
+                application_name=application_name,
+            )
+        )
+        .set(drivername="postgresql+asyncpg")
         .render_as_string(hide_password=False)
     )
     engine = create_engine(as_sync_url(explicit_async_url))
     try:
         with engine.connect() as connection:
-            assert connection.scalar(select(1)) == 1
+            configured_name = connection.scalar(
+                text("SELECT current_setting('application_name')")
+            )
+            assert configured_name == application_name
     finally:
         engine.dispose()
 
@@ -152,6 +170,35 @@ def test_seed_cli_sanitizes_bad_password_failure(test_settings: Settings) -> Non
     assert wrong_password not in result.stderr
 
 
+def test_seed_cli_sanitizes_invalid_connection_option(
+    test_settings: Settings,
+) -> None:
+    option_value = "do-not-expose-invalid-option"
+    invalid_url = (
+        make_url(str(test_settings.database_url))
+        .set(query={"unsupported": option_value})
+        .render_as_string(hide_password=False)
+    )
+    environment = os.environ.copy()
+    environment["DATABASE_URL"] = invalid_url
+
+    result = subprocess.run(
+        ["k-recall", "seed"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=environment,
+    )
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr == (
+        "Configuration error: DATABASE_URL contains unsupported connection options\n"
+    )
+    assert option_value not in result.stderr
+
+
 def test_seed_cli_sanitizes_closed_port_failure(test_settings: Settings) -> None:
     with socket.socket() as available_port:
         available_port.bind(("127.0.0.1", 0))
@@ -178,3 +225,14 @@ def test_seed_cli_sanitizes_closed_port_failure(test_settings: Settings) -> None
     assert result.stderr == "Seed failed: initial seed failed\n"
     assert "Traceback" not in result.stderr
     assert unavailable_url not in result.stderr
+
+
+def _database_url_with_options(settings: Settings, **options: str) -> str:
+    database_url = make_url(str(settings.database_url))
+    query = {
+        key: value
+        for key, value in database_url.query.items()
+        if key not in {"application_name", "ssl", "sslmode"}
+    }
+    query.update(options)
+    return database_url.set(query=query).render_as_string(hide_password=False)

@@ -39,6 +39,12 @@ def test_sync_url_translates_explicit_asyncpg_ssl_for_psycopg2() -> None:
     assert url.query == {"sslmode": "disable", "application_name": "k-recall"}
 
 
+def test_async_url_preserves_application_name_for_engine_configuration() -> None:
+    url = as_async_url(f"{DEV_URL}?sslmode=disable&application_name=k-recall")
+
+    assert url.query == {"ssl": "disable", "application_name": "k-recall"}
+
+
 def test_url_converters_reject_both_ssl_option_names() -> None:
     value = f"{DEV_URL}?ssl=disable&sslmode=disable"
 
@@ -46,6 +52,26 @@ def test_url_converters_reject_both_ssl_option_names() -> None:
         as_async_url(value)
     with pytest.raises(ConfigurationError, match="both ssl and sslmode"):
         as_sync_url(value)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "unsupported=do-not-expose-unknown",
+        "application_name=do-not-expose-first&application_name=do-not-expose-second",
+        "ssl=do-not-expose-invalid",
+    ],
+)
+def test_url_converters_reject_unsupported_duplicate_and_invalid_options(
+    query: str,
+) -> None:
+    for converter in (as_async_url, as_sync_url):
+        with pytest.raises(ConfigurationError) as caught:
+            converter(f"{DEV_URL}?{query}")
+
+        message = str(caught.value)
+        assert "secret" not in message
+        assert "do-not-expose" not in message
 
 
 @pytest.mark.parametrize(

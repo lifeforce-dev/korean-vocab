@@ -22,6 +22,15 @@ _POSTGRES_DRIVERS = {
     "postgresql+asyncpg",
     "postgresql+psycopg2",
 }
+_SUPPORTED_QUERY_KEYS = {"application_name", "ssl", "sslmode"}
+_SUPPORTED_SSL_MODES = {
+    "allow",
+    "disable",
+    "prefer",
+    "require",
+    "verify-ca",
+    "verify-full",
+}
 _REDIRECTING_QUERY_KEYS = {
     "database",
     "dbname",
@@ -67,7 +76,24 @@ def _parse_postgres_url(value: str | None, setting_name: str) -> URL:
         raise ConfigurationError(f"{setting_name} must use PostgreSQL")
     if not url.database:
         raise ConfigurationError(f"{setting_name} must name a database")
+    _validate_connection_options(url, setting_name)
     return url
+
+
+def _validate_connection_options(url: URL, setting_name: str) -> None:
+    if any(not isinstance(value, str) for value in url.query.values()):
+        raise ConfigurationError(
+            f"{setting_name} contains duplicate connection options"
+        )
+    if set(url.query).difference(_SUPPORTED_QUERY_KEYS):
+        raise ConfigurationError(
+            f"{setting_name} contains unsupported connection options"
+        )
+    if "ssl" in url.query and "sslmode" in url.query:
+        raise ConfigurationError(f"{setting_name} cannot contain both ssl and sslmode")
+    ssl_value = url.query.get("ssl", url.query.get("sslmode"))
+    if ssl_value is not None and ssl_value not in _SUPPORTED_SSL_MODES:
+        raise ConfigurationError(f"{setting_name} contains an invalid SSL option")
 
 
 def as_async_url(value: str | None, setting_name: str = "DATABASE_URL") -> URL:
@@ -90,10 +116,12 @@ def _translate_ssl_option(
     url: URL, setting_name: str, *, source: str, target: str
 ) -> URL:
     query = dict(url.query)
-    if "ssl" in query and "sslmode" in query:
-        raise ConfigurationError(f"{setting_name} cannot contain both ssl and sslmode")
     source_value = query.pop(source, None)
     if source_value is not None:
+        if not isinstance(source_value, str):
+            raise ConfigurationError(
+                f"{setting_name} contains duplicate connection options"
+            )
         query[target] = source_value
     return url.set(query=query)
 

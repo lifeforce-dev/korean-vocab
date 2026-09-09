@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from k_recall.config import Settings, as_async_url
+from k_recall.config import ConfigurationError, Settings, as_async_url
 
 __all__ = ["DatabaseResources", "create_database_resources"]
 
@@ -40,8 +40,16 @@ class DatabaseResources:
 
 def create_database_resources(settings: Settings) -> DatabaseResources:
     """Create an async engine without opening a database connection."""
+    database_url = as_async_url(settings.database_url)
+    application_name = database_url.query.get("application_name")
+    if application_name is not None and not isinstance(application_name, str):
+        raise ConfigurationError("DATABASE_URL contains duplicate connection options")
+    connect_args: dict[str, object] = {}
+    if application_name is not None:
+        connect_args["server_settings"] = {"application_name": application_name}
     engine = create_async_engine(
-        as_async_url(settings.database_url),
+        database_url.difference_update_query(["application_name"]),
+        connect_args=connect_args,
         pool_pre_ping=True,
         pool_size=settings.database_pool_size,
         max_overflow=settings.database_max_overflow,

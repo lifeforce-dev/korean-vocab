@@ -167,6 +167,34 @@ async def test_bad_password_returns_sanitized_unavailable_and_disposes_resources
         await valid_resources.dispose()
 
 
+async def test_invalid_connection_option_returns_sanitized_configuration_failure(
+    test_settings: Settings,
+) -> None:
+    option_value = "do-not-expose-invalid-option"
+    invalid_url = (
+        make_url(str(test_settings.database_url))
+        .set(query={"unsupported": option_value})
+        .render_as_string(hide_password=False)
+    )
+    application = create_app(Settings(database_url=invalid_url))
+
+    async with (
+        application.router.lifespan_context(application),
+        AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://test"
+        ) as client,
+    ):
+        health = await client.get("/healthz")
+        corpus = await client.get("/api/corpus")
+
+    assert health.status_code == 503
+    assert health.json() == {"detail": "database configuration is unavailable"}
+    assert corpus.status_code == 503
+    assert corpus.headers["cache-control"] == "no-store"
+    assert corpus.json() == {"detail": "database configuration is unavailable"}
+    assert option_value not in f"{health.text}{corpus.text}"
+
+
 async def test_lifespan_disposes_engine_after_failed_request(
     test_settings: Settings,
 ) -> None:
