@@ -4,5 +4,10 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/js/*.test.mjs"
+  },
+  "devDependencies": {
+    "htmx.org": "2.0.10",
+    "lint-staged": "17.5.0",
+    "stylelint": "17.15.0"
   }
 }
