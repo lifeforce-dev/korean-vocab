@@ -19,6 +19,7 @@ from k_recall.models import PublishedState
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
+from tests.search_support import fixture_corpus
 
 COLLISION_ENTRY_IDS = (
     "phrasebook-snapshot",
@@ -252,6 +253,60 @@ async def test_local_search_chips_keyboard_and_related_links_make_no_requests(
             == "2px"
         )
 
+        assert same_origin_requests == []
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_filtered_fuzzy_counts_separator_browse_and_unknown_hash(
+    browser_base_url: str,
+    database_resources: DatabaseResources,
+) -> None:
+    await seed_initial_corpus(
+        database_resources.session_factory, fixture_corpus("filtered-fuzzy")
+    )
+
+    async with _browser_page(browser_base_url) as page:
+        await page.goto("/#missing-entry")
+        await expect(page.locator(".entry")).to_have_count(2)
+        same_origin_requests: list[str] = []
+        page.on(
+            "request",
+            lambda request: (
+                same_origin_requests.append(request.url)
+                if request.url.startswith(f"{browser_base_url}/")
+                else None
+            ),
+        )
+        search = page.locator("#_reader-search")
+        later = page.locator('.chip[data-group="later"]')
+        await search.fill("needle")
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator(".entry")).to_have_id("direct")
+        await later.click()
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator(".entry")).to_have_id("fuzzy")
+        await expect(later).to_have_attribute("aria-pressed", "true")
+        await expect(later.locator(".chip-count")).to_have_text("0")
+        await expect(
+            page.locator('.chip[data-group="earlier"] .chip-count')
+        ).to_have_text("1")
+
+        await page.evaluate("window.location.hash = 'another-missing-entry'")
+        await expect(page).to_have_url(re.compile(r"/#another-missing-entry$"))
+        await expect(search).to_have_value("needle")
+        await expect(later).to_have_attribute("aria-pressed", "true")
+        await expect(page.locator(".entry")).to_have_id("fuzzy")
+        await expect(page.locator(".is-highlighted")).to_have_count(0)
+
+        separators = " -'\u2019"
+        await search.fill(separators)
+        await expect(search).to_have_value(separators)
+        await expect(later).to_have_attribute("aria-pressed", "true")
+        await expect(page.locator(".results")).to_have_count(0)
+        await expect(page.locator(".group")).to_have_count(1)
+        await expect(page.locator(".entry")).to_have_id("fuzzy")
+        await expect(later.locator(".chip-count")).to_have_text("1")
+        await expect(page.locator(".group-count")).to_have_text("1")
         assert same_origin_requests == []
         assert await page.evaluate("window.__cspViolations") == []
 
