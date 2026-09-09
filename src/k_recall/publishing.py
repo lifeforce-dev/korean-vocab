@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from k_recall.materialization import materialize_revision
 from k_recall.models import ContentRevision
 from k_recall.repository import (
     add_revision,
@@ -103,6 +104,7 @@ async def publish_corpus(
                 message=request.message,
                 restored_from_id=restored_from_id,
             )
+            await materialize_revision(session, revision.id, corpus)
             state.revision_id = revision.id
             summary.revision = revision.id
         return summary

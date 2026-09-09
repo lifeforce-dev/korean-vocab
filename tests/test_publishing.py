@@ -10,6 +10,10 @@ from k_recall.database import DatabaseResources
 from k_recall.repository import add_revision
 from k_recall.routers.publishing import MAX_BODY_BYTES
 from k_recall.schemas import CorpusDocument
+from tests.test_materialization import (
+    assert_materialized_revision,
+    read_materialized_rows,
+)
 
 
 @pytest.mark.parametrize("endpoint", ["validate", "publish"])
@@ -319,7 +323,10 @@ async def test_publish_dry_run_counts_idempotence_stale_head_and_public_refresh(
     owner_headers: dict[str, str],
     seeded_revision: int,
     seed_document: CorpusDocument,
+    database_resources: DatabaseResources,
 ) -> None:
+    async with database_resources.session() as observer:
+        before = await read_materialized_rows(observer)
     corpus = seed_document.model_dump(exclude_unset=True)
     corpus["groups"].append(
         {"id": "new-group", "name": "New group", "description": "A new group"}
@@ -346,6 +353,8 @@ async def test_publish_dry_run_counts_idempotence_stale_head_and_public_refresh(
         "unchanged": False,
     }
     assert preview.json() == expected
+    async with database_resources.session() as observer:
+        assert await read_materialized_rows(observer) == before
     await _assert_single_revision(
         api_client, owner_headers, seeded_revision, seed_document
     )
@@ -355,6 +364,11 @@ async def test_publish_dry_run_counts_idempotence_stale_head_and_public_refresh(
     )
     assert published.status_code == 201
     new_revision = published.json()["revision"]
+    async with database_resources.session() as observer:
+        await assert_materialized_revision(
+            observer, new_revision, CorpusDocument.model_validate(corpus)
+        )
+        after_publish = await read_materialized_rows(observer)
     assert published.json() == expected | {"revision": new_revision}
     assert (await api_client.get("/api/corpus")).json() == {
         "revision": new_revision,
@@ -391,6 +405,8 @@ async def test_publish_dry_run_counts_idempotence_stale_head_and_public_refresh(
     ).json()["revisions"]
     assert [item["revision"] for item in history] == [new_revision, seeded_revision]
     assert history[0]["message"] == "owner edit"
+    async with database_resources.session() as observer:
+        assert await read_materialized_rows(observer) == after_publish
 
 
 @pytest.mark.parametrize(
@@ -445,6 +461,7 @@ async def test_deletions_require_permission_and_restore_appends_history(
     owner_headers: dict[str, str],
     seeded_revision: int,
     seed_document: CorpusDocument,
+    database_resources: DatabaseResources,
 ) -> None:
     corpus = seed_document.model_dump(exclude_unset=True)
     corpus["entries"] = [dict(corpus["entries"][0], notes={})]
@@ -503,6 +520,13 @@ async def test_deletions_require_permission_and_restore_appends_history(
     )
     assert metadata.json()["restored_from_id"] == seeded_revision
     assert metadata.json()["created_at"].endswith("Z")
+    async with database_resources.session() as observer:
+        await assert_materialized_revision(observer, seeded_revision, seed_document)
+        await assert_materialized_revision(
+            observer, deleted_revision, CorpusDocument.model_validate(corpus)
+        )
+        await assert_materialized_revision(observer, restored_revision, seed_document)
+        after_restore = await read_materialized_rows(observer)
     same = await api_client.post(
         "/api/publishing/restore",
         headers=owner_headers,
@@ -524,6 +548,8 @@ async def test_deletions_require_permission_and_restore_appends_history(
         },
     )
     assert stale.status_code == 409
+    async with database_resources.session() as observer:
+        assert await read_materialized_rows(observer) == after_restore
     removed_again = await api_client.post(
         "/api/publishing/restore",
         headers=owner_headers,
@@ -583,6 +609,12 @@ async def test_restore_revalidates_historical_content_before_writes(
     )
     assert inspected.status_code == 200
     assert inspected.json()["corpus"] == corpus
+    async with database_resources.session() as observer:
+        rows = await read_materialized_rows(observer)
+        assert all(
+            {row["revision_id"] for row in values} <= {seeded_revision}
+            for values in rows.values()
+        )
 
 
 async def test_history_is_bounded_ordered_exclusive_and_owner_only(

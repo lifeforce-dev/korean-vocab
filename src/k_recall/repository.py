@@ -15,7 +15,7 @@ __all__ = [
     "lock_published_state",
 ]
 
-EXPECTED_ALEMBIC_REVISION = "0001"
+EXPECTED_ALEMBIC_REVISION = "0002"
 
 
 async def lock_published_state(session: AsyncSession) -> PublishedState:
@@ -74,10 +74,15 @@ async def get_published_revision(session: AsyncSession) -> ContentRevision | Non
 async def is_schema_current(session: AsyncSession) -> bool:
     """Check required tables and the exact expected Alembic revision."""
     tables = await session.execute(
-        text("SELECT to_regclass('content_revision'), to_regclass('published_state')")
+        text(
+            "SELECT to_regclass('content_revision'), to_regclass('published_state'), "
+            "to_regclass('alembic_version'), to_regclass('revision_materialization'), "
+            "to_regclass('revision_group'), to_regclass('revision_entry'), "
+            "to_regclass('revision_alias'), to_regclass('revision_usage'), "
+            "to_regclass('revision_reference')"
+        )
     )
-    content_table, state_table = tables.one()
-    if content_table is None or state_table is None:
+    if any(table is None for table in tables.one()):
         return False
     revision = await session.execute(text("SELECT version_num FROM alembic_version"))
     return revision.scalar_one_or_none() == EXPECTED_ALEMBIC_REVISION

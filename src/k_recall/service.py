@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from k_recall.materialization import materialize_revision
 from k_recall.repository import (
     add_revision,
     get_published_revision,
@@ -103,6 +104,7 @@ async def seed_initial_corpus(
                     corpus=corpus_value,
                     message="Initial corpus",
                 )
+                await materialize_revision(session, revision.id, corpus)
                 state.revision_id = revision.id
             return SeedResult(revision=revision.id, initialized=True)
         except (OSError, PostgresError, SQLAlchemyError) as error:

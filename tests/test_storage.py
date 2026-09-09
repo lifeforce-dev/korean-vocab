@@ -5,13 +5,13 @@ import socket
 import subprocess
 
 import pytest
-from sqlalchemy import create_engine, func, make_url, select, text
+from sqlalchemy import create_engine, event, func, make_url, select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
 
-import k_recall.service as service_module
 from k_recall.config import Settings, as_sync_url
 from k_recall.database import DatabaseResources, create_database_resources
+from k_recall.materialization import materialize_revision
 from k_recall.models import ContentRevision, PublishedState
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
@@ -19,6 +19,10 @@ from k_recall.service import (
     StorageUnavailableError,
     read_published_corpus,
     seed_initial_corpus,
+)
+from tests.test_materialization import (
+    assert_materialized_revision,
+    read_materialized_rows,
 )
 
 
@@ -44,6 +48,7 @@ async def test_seed_is_repeatable_and_preserves_an_existing_head(
             corpus=changed_value,
             message="Owner content",
         )
+        await materialize_revision(session, revision.id, changed_document)
         state = await session.get(PublishedState, 1, with_for_update=True)
         assert state is not None
         state.revision_id = revision.id
@@ -59,42 +64,61 @@ async def test_seed_is_repeatable_and_preserves_an_existing_head(
     assert after_owner_content.revision == revision.id
     assert published.corpus == changed_document
     assert revision_count == 2
+    async with database_resources.session() as observer:
+        await assert_materialized_revision(observer, first.revision, seed_document)
+        await assert_materialized_revision(observer, revision.id, changed_document)
+        rows = await read_materialized_rows(observer)
+        assert len(rows["revision_materialization"]) == 2
 
 
+@pytest.mark.parametrize(
+    "failure_statement", ["INSERT INTO revision_alias", "UPDATE published_state"]
+)
 async def test_seed_failure_rolls_back_revision_and_head(
     database_resources: DatabaseResources,
     seed_document: CorpusDocument,
-    monkeypatch: pytest.MonkeyPatch,
+    failure_statement: str,
 ) -> None:
-    real_add_revision = service_module.add_revision
+    failure = SQLAlchemyError("forced storage failure")
 
-    async def fail_after_insert(
-        session: AsyncSession,
-        *,
-        schema_version: int,
-        corpus: dict[str, object],
-        message: str,
-    ) -> ContentRevision:
-        await real_add_revision(
-            session,
-            schema_version=schema_version,
-            corpus=corpus,
-            message=message,
-        )
-        raise SQLAlchemyError("forced storage failure")
+    def fail_after_write(
+        connection: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        if statement.startswith(failure_statement):
+            raise failure
 
-    monkeypatch.setattr(service_module, "add_revision", fail_after_insert)
-
-    with pytest.raises(StorageUnavailableError, match="initial seed failed"):
-        await seed_initial_corpus(database_resources.session_factory, seed_document)
+    engine = database_resources.engine.sync_engine
+    event.listen(engine, "after_cursor_execute", fail_after_write)
+    try:
+        with pytest.raises(
+            StorageUnavailableError, match="initial seed failed"
+        ) as caught:
+            await seed_initial_corpus(database_resources.session_factory, seed_document)
+    finally:
+        event.remove(engine, "after_cursor_execute", fail_after_write)
+    assert caught.value.__cause__ is failure
 
     async with database_resources.session_factory() as session:
         revision_count = await session.scalar(select(func.count(ContentRevision.id)))
         state = await session.get(PublishedState, 1)
+        assert all(
+            not rows for rows in (await read_materialized_rows(session)).values()
+        )
 
     assert revision_count == 0
     assert state is not None
     assert state.revision_id is None
+    retried = await seed_initial_corpus(
+        database_resources.session_factory, seed_document
+    )
+    assert retried.initialized is True
+    async with database_resources.session() as observer:
+        await assert_materialized_revision(observer, retried.revision, seed_document)
 
 
 async def test_standard_sslmode_disable_connects_through_asyncpg(

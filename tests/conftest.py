@@ -10,13 +10,21 @@ import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, delete, text
 
 from alembic import command
 from k_recall.auth import token_digest
 from k_recall.config import Settings, as_sync_url, validate_test_database_url
 from k_recall.database import DatabaseResources, create_database_resources
 from k_recall.main import create_app
+from k_recall.models import (
+    RevisionAlias,
+    RevisionEntry,
+    RevisionGroup,
+    RevisionMaterialization,
+    RevisionReference,
+    RevisionUsage,
+)
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
 
@@ -81,6 +89,15 @@ def clean_database(
     def clean() -> None:
         with engine.begin() as connection:
             connection.execute(text("UPDATE published_state SET revision_id = NULL"))
+            for model in (
+                RevisionReference,
+                RevisionUsage,
+                RevisionAlias,
+                RevisionEntry,
+                RevisionGroup,
+                RevisionMaterialization,
+            ):
+                connection.execute(delete(model))
             connection.execute(text("DELETE FROM content_revision"))
 
     clean()

@@ -15,6 +15,7 @@ from playwright.async_api import Page, async_playwright, expect
 from k_recall.config import Settings
 from k_recall.database import DatabaseResources
 from k_recall.main import create_app
+from k_recall.materialization import materialize_revision
 from k_recall.models import PublishedState
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
@@ -102,6 +103,7 @@ async def _publish_fixture(
             corpus=corpus.model_dump(mode="json", exclude_unset=True),
             message=message,
         )
+        await materialize_revision(session, revision.id, corpus)
         state.revision_id = revision.id
     return revision.id
 

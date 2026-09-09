@@ -4,9 +4,10 @@ import socket
 from copy import deepcopy
 from unittest.mock import Mock
 
+import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event, make_url, select
+from sqlalchemy import event, make_url, select, text
 
 from alembic import command
 from k_recall.config import Settings
@@ -14,7 +15,7 @@ from k_recall.database import DatabaseResources, create_database_resources
 from k_recall.main import create_app
 from k_recall.models import ContentRevision, PublishedState
 from k_recall.schemas import CorpusDocument
-from k_recall.service import seed_initial_corpus
+from k_recall.service import StorageUnavailableError, check_health, seed_initial_corpus
 
 
 async def test_health_succeeds_before_seed_and_corpus_is_unavailable(
@@ -28,6 +29,57 @@ async def test_health_succeeds_before_seed_and_corpus_is_unavailable(
     assert corpus.status_code == 503
     assert corpus.headers["cache-control"] == "no-store"
     assert corpus.json() == {"detail": "published corpus is not initialized"}
+
+
+@pytest.mark.parametrize(
+    "rename_statement",
+    [
+        "ALTER TABLE content_revision RENAME TO missing_content_revision",
+        "ALTER TABLE published_state RENAME TO missing_published_state",
+        "ALTER TABLE alembic_version RENAME TO missing_alembic_version",
+        "ALTER TABLE revision_materialization RENAME TO missing_materialization",
+        "ALTER TABLE revision_group RENAME TO missing_revision_group",
+        "ALTER TABLE revision_entry RENAME TO missing_revision_entry",
+        "ALTER TABLE revision_alias RENAME TO missing_revision_alias",
+        "ALTER TABLE revision_usage RENAME TO missing_revision_usage",
+        "ALTER TABLE revision_reference RENAME TO missing_revision_reference",
+        "UPDATE alembic_version SET version_num = '0001'",
+    ],
+)
+async def test_health_requires_every_table_at_current_migration(
+    database_resources: DatabaseResources,
+    api_client: AsyncClient,
+    rename_statement: str,
+) -> None:
+    async with database_resources.session() as session:
+        try:
+            await session.execute(text(rename_statement))
+            with pytest.raises(
+                StorageUnavailableError, match="database schema is unavailable"
+            ):
+                await check_health(session)
+        finally:
+            await session.rollback()
+    assert (await api_client.get("/healthz")).status_code == 200
+
+
+async def test_health_requires_migration_0002(
+    test_settings: Settings, migration_config: Config
+) -> None:
+    command.downgrade(migration_config, "0001")
+    application = create_app(test_settings)
+    try:
+        async with (
+            application.router.lifespan_context(application),
+            AsyncClient(
+                transport=ASGITransport(app=application), base_url="http://test"
+            ) as client,
+        ):
+            health = await client.get("/healthz")
+    finally:
+        command.upgrade(migration_config, "head")
+    assert health.status_code == 503
+    assert health.json() == {"detail": "database schema is unavailable"}
 
 
 async def test_corpus_returns_exact_seed_without_optional_nulls(
