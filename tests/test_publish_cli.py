@@ -361,6 +361,100 @@ def test_real_http_auth_and_stale_failures_are_sanitized(
     assert draft.read_bytes() == original
 
 
+def test_successful_history_redacts_numeric_token_strings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token = "123456"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KRECALL_URL", "https://example.com")
+    monkeypatch.setenv("KRECALL_TOKEN", token)
+    requests = 0
+
+    def history(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        return httpx.Response(
+            200,
+            json={
+                "revisions": [
+                    {
+                        "revision": 7,
+                        "schema_version": 1,
+                        "message": f"keep before {token} middle {token} after",
+                        "created_at": "2026-09-09T12:00:00Z",
+                        "restored_from_id": 3,
+                    }
+                ]
+            },
+            request=request,
+        )
+
+    stdout = StringIO()
+    stderr = StringIO()
+    status = main(
+        ["revisions"],
+        transport=httpx.MockTransport(history),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert (status, stderr.getvalue(), requests) == (0, "", 1)
+    assert token not in stdout.getvalue()
+    result = json.loads(stdout.getvalue())
+    assert result == {
+        "revisions": [
+            {
+                "revision": 7,
+                "schema_version": 1,
+                "message": "keep before [REDACTED] middle [REDACTED] after",
+                "created_at": "2026-09-09T12:00:00Z",
+                "restored_from_id": 3,
+            }
+        ]
+    }
+
+
+def test_history_redaction_preserves_matching_numeric_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    token = "123456"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KRECALL_URL", "https://example.com")
+    monkeypatch.setenv("KRECALL_TOKEN", token)
+
+    def history(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "revisions": [
+                    {
+                        "revision": 123456,
+                        "schema_version": 1,
+                        "message": f"redact {token}",
+                        "created_at": "2026-09-09T12:00:00Z",
+                        "restored_from_id": None,
+                    }
+                ]
+            },
+            request=request,
+        )
+
+    stdout = StringIO()
+    stderr = StringIO()
+    status = main(
+        ["revisions"],
+        transport=httpx.MockTransport(history),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    result = json.loads(stdout.getvalue())
+    assert (status, stderr.getvalue()) == (0, "")
+    assert result["revisions"][0]["revision"] == 123456
+    assert result["revisions"][0]["message"] == "redact [REDACTED]"
+
+
 @pytest.mark.parametrize(
     "invalid_url",
     [

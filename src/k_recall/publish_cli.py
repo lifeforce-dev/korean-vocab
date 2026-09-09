@@ -410,10 +410,23 @@ def _install_draft(path: Path, content: str, *, overwrite: bool) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
-def _json_stdout(value: object, stdout: TextIO) -> None:
+def _redact_server_strings(value: object, token: str) -> object:
+    if isinstance(value, str):
+        return value.replace(token, "[REDACTED]")
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        return [_redact_server_strings(item, token) for item in items]
+    if isinstance(value, dict):
+        items = cast("dict[object, object]", value)
+        return {key: _redact_server_strings(item, token) for key, item in items.items()}
+    return value
+
+
+def _json_stdout(value: object, stdout: TextIO, *, token: str | None = None) -> None:
     if isinstance(value, BaseModel):
-        stdout.write(value.model_dump_json() + "\n")
-        return
+        value = value.model_dump(mode="json")
+    if token is not None:
+        value = _redact_server_strings(value, token)
     stdout.write(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
@@ -476,7 +489,7 @@ def _execute(
             result = _parse_success(
                 response, PublicationSummary, is_write=command == "publish"
             )
-            _json_stdout(result, stdout)
+            _json_stdout(result, stdout, token=token)
             return
 
         if command == "revisions":
@@ -490,7 +503,7 @@ def _execute(
                 token=token,
                 params=params,
             )
-            _json_stdout(_parse_success(response, RevisionHistory), stdout)
+            _json_stdout(_parse_success(response, RevisionHistory), stdout, token=token)
             return
 
         if command == "restore":
@@ -511,7 +524,9 @@ def _execute(
                 is_write=True,
             )
             _json_stdout(
-                _parse_success(response, PublicationSummary, is_write=True), stdout
+                _parse_success(response, PublicationSummary, is_write=True),
+                stdout,
+                token=token,
             )
             return
     raise AssertionError("argparse returned an unknown command")
