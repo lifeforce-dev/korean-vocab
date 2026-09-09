@@ -1,16 +1,27 @@
-"""FastAPI application factory and read-only corpus routes."""
+"""FastAPI application factory, HTTP errors, and public corpus routes."""
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, FastAPI, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from k_recall.auth import FailureLimiter
 from k_recall.config import ConfigurationError, Settings, get_settings
 from k_recall.database import DatabaseResources, create_database_resources
 from k_recall.dependencies import SessionDependency
-from k_recall.routers import reader_router
+from k_recall.publishing import (
+    DeletionPermissionError,
+    RevisionConflictError,
+    RevisionNotFoundError,
+)
+from k_recall.routers import publishing_router, reader_router
+from k_recall.routers.publishing import safe_validation_errors
 from k_recall.routers.reader import READER_HEADERS
 from k_recall.schemas import CorpusResponse, HealthResponse
 from k_recall.service import (
@@ -27,6 +38,65 @@ __all__ = ["app", "create_app"]
 
 health_router = APIRouter(tags=["health"])
 corpus_router = APIRouter(prefix="/api", tags=["corpus"])
+
+
+class PublishingHeadersMiddleware:
+    """Disable caching and active content on every publishing API response."""
+
+    _app: ASGIApp
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/api/publishing"):
+            await self._app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store"
+                headers["Content-Security-Policy"] = (
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+                )
+            await send(message)
+
+        await self._app(scope, receive, send_with_headers)
+
+
+async def publication_error_handler(request: Request, error: Exception) -> JSONResponse:
+    """Map publication failures without returning submitted values or storage errors."""
+    if isinstance(error, RevisionConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(error), "current_revision": error.current_revision},
+        )
+    if isinstance(error, DeletionPermissionError):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {
+                        "loc": ["body", "allow_deletions"],
+                        "msg": str(error),
+                        "type": "deletion_permission",
+                    }
+                ]
+            },
+        )
+    return JSONResponse(status_code=404, content={"detail": "revision was not found"})
+
+
+async def validation_error_handler(request: Request, error: Exception) -> JSONResponse:
+    """Remove submitted path/query values from owner API validation failures."""
+    if not isinstance(error, RequestValidationError):
+        return JSONResponse(status_code=422, content={"detail": "invalid request"})
+    if request.url.path.startswith("/api/publishing"):
+        return JSONResponse(
+            status_code=422, content={"detail": safe_validation_errors(error.errors())}
+        )
+    return await request_validation_exception_handler(request, error)
 
 
 @health_router.get(
@@ -94,8 +164,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         resources: DatabaseResources | None
+        application_settings = settings or get_settings()
+        application.state.settings = application_settings
+        application.state.auth_limiter = FailureLimiter()
         try:
-            resources = create_database_resources(settings or get_settings())
+            resources = create_database_resources(application_settings)
         except ConfigurationError:
             resources = None
         application.state.database_resources = resources
@@ -106,6 +179,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await resources.dispose()
 
     application = FastAPI(title="K-Recall", lifespan=lifespan)
+    application.add_middleware(PublishingHeadersMiddleware)
     application.mount(
         "/static",
         StaticFiles(directory=STATIC_DIRECTORY),
@@ -114,6 +188,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(reader_router)
     application.include_router(health_router)
     application.include_router(corpus_router)
+    application.include_router(publishing_router)
+    application.add_exception_handler(RequestValidationError, validation_error_handler)
+    for error_type in (
+        RevisionConflictError,
+        DeletionPermissionError,
+        RevisionNotFoundError,
+    ):
+        application.add_exception_handler(error_type, publication_error_handler)
     application.add_exception_handler(
         StorageUnavailableError, storage_unavailable_handler
     )

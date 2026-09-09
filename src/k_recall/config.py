@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL, make_url
 from sqlalchemy.exc import ArgumentError
@@ -56,8 +56,9 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    database_url: str | None = None
-    test_database_url: str | None = None
+    database_url: str | None = Field(default=None, repr=False)
+    test_database_url: str | None = Field(default=None, repr=False)
+    publish_token_sha256: SecretStr | None = None
     database_pool_size: int = Field(default=5, ge=1, le=20)
     database_max_overflow: int = Field(default=5, ge=0, le=20)
     database_pool_recycle_seconds: int = Field(default=300, ge=30, le=3600)

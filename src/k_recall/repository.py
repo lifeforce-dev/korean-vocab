@@ -9,7 +9,9 @@ __all__ = [
     "EXPECTED_ALEMBIC_REVISION",
     "add_revision",
     "get_published_revision",
+    "get_revision",
     "is_schema_current",
+    "list_revisions",
     "lock_published_state",
 ]
 
@@ -28,17 +30,35 @@ async def add_revision(
     schema_version: int,
     corpus: dict[str, object],
     message: str,
+    restored_from_id: int | None = None,
 ) -> ContentRevision:
     """Stage a revision insert without committing its transaction."""
     revision = ContentRevision(
         schema_version=schema_version,
         corpus=corpus,
         message=message,
-        restored_from_id=None,
+        restored_from_id=restored_from_id,
     )
     session.add(revision)
     await session.flush()
     return revision
+
+
+async def get_revision(
+    session: AsyncSession, revision_id: int
+) -> ContentRevision | None:
+    """Read one historical revision without changing it."""
+    return await session.get(ContentRevision, revision_id)
+
+
+async def list_revisions(
+    session: AsyncSession, *, before_id: int | None, limit: int
+) -> list[ContentRevision]:
+    """Read a bounded, deterministic page using the generated revision ID."""
+    statement = select(ContentRevision).order_by(ContentRevision.id.desc()).limit(limit)
+    if before_id is not None:
+        statement = statement.where(ContentRevision.id < before_id)
+    return list((await session.scalars(statement)).all())
 
 
 async def get_published_revision(session: AsyncSession) -> ContentRevision | None:

@@ -1,6 +1,7 @@
 """Real PostgreSQL fixtures guarded against non-test database cleanup."""
 
 import json
+import secrets
 from collections.abc import AsyncIterator, Iterator
 from importlib.resources import files
 from typing import cast
@@ -8,13 +9,16 @@ from typing import cast
 import pytest
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, text
 
 from alembic import command
+from k_recall.auth import token_digest
 from k_recall.config import Settings, as_sync_url, validate_test_database_url
 from k_recall.database import DatabaseResources, create_database_resources
 from k_recall.main import create_app
 from k_recall.schemas import CorpusDocument
+from k_recall.service import seed_initial_corpus
 
 type JsonObject = dict[str, object]
 
@@ -29,9 +33,23 @@ def database_urls() -> tuple[str, str]:
 
 
 @pytest.fixture(scope="session")
-def test_settings(database_urls: tuple[str, str]) -> Settings:
+def owner_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+@pytest.fixture
+def owner_headers(owner_token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {owner_token}"}
+
+
+@pytest.fixture(scope="session")
+def test_settings(database_urls: tuple[str, str], owner_token: str) -> Settings:
     _, test_database_url = database_urls
-    return Settings(database_url=test_database_url, test_database_url=test_database_url)
+    return Settings(
+        database_url=test_database_url,
+        test_database_url=test_database_url,
+        publish_token_sha256=SecretStr(token_digest(owner_token)),
+    )
 
 
 @pytest.fixture(scope="session")
@@ -95,6 +113,16 @@ async def database_resources(
         yield resources
     finally:
         await resources.dispose()
+
+
+@pytest.fixture
+async def seeded_revision(
+    database_resources: DatabaseResources, seed_document: CorpusDocument
+) -> int:
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, seed_document
+    )
+    return seeded.revision
 
 
 @pytest.fixture

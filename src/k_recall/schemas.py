@@ -1,6 +1,6 @@
 """Strict schema and reference validation for corpus documents."""
 
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Literal, Self, cast
 
 from pydantic import (
@@ -19,11 +19,21 @@ __all__ = [
     "Group",
     "HealthResponse",
     "Notes",
+    "PublicationRequest",
+    "PublicationSummary",
+    "RestoreRequest",
+    "RevisionHistory",
+    "RevisionMetadata",
+    "RevisionResponse",
     "Usage",
 ]
 
 MAX_TEXT_LENGTH = 10_000
 MAX_NESTED_ITEMS = 100
+MAX_REVISION = 2_147_483_647
+
+type RevisionId = Annotated[int, Field(gt=0, le=MAX_REVISION)]
+type PublicationMessage = Annotated[str, Field(max_length=500)]
 
 type Identifier = Annotated[
     str,
@@ -204,6 +214,57 @@ class HealthResponse(StrictModel):
     """Return database and migration readiness."""
 
     status: Literal["ok"] = "ok"
+
+
+class PublicationRequest(StrictModel):
+    """Require the editor's base revision and explicit deletion permission."""
+
+    expected_revision: RevisionId
+    corpus: CorpusDocument
+    message: PublicationMessage
+    allow_deletions: bool = False
+
+
+class RestoreRequest(StrictModel):
+    """Select historical content to publish against the current head."""
+
+    expected_revision: RevisionId
+    revision: RevisionId
+    message: PublicationMessage
+
+
+class PublicationSummary(StrictModel):
+    """Count group and entry changes by stable ID."""
+
+    revision: RevisionId
+    added: int = Field(ge=0)
+    updated: int = Field(ge=0)
+    deleted: int = Field(ge=0)
+    unchanged: bool
+
+
+class RevisionMetadata(StrictModel):
+    """Describe one immutable revision for owner inspection."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, from_attributes=True)
+
+    revision: RevisionId
+    schema_version: int
+    message: PublicationMessage
+    created_at: datetime
+    restored_from_id: RevisionId | None
+
+
+class RevisionResponse(RevisionMetadata):
+    """Return historical JSON even when its schema is no longer supported."""
+
+    corpus: dict[str, object]
+
+
+class RevisionHistory(StrictModel):
+    """Return a bounded page of newest-first revision metadata."""
+
+    revisions: list[RevisionMetadata]
 
 
 def _duplicates(values: list[str]) -> set[str]:
