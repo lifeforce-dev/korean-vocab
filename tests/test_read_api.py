@@ -6,11 +6,11 @@ from unittest.mock import Mock
 
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event, make_url
+from sqlalchemy import event, make_url, select
 
 from alembic import command
 from k_recall.config import Settings
-from k_recall.database import DatabaseResources
+from k_recall.database import DatabaseResources, create_database_resources
 from k_recall.main import create_app
 from k_recall.models import ContentRevision, PublishedState
 from k_recall.schemas import CorpusDocument
@@ -126,6 +126,45 @@ async def test_closed_port_returns_sanitized_unavailable(
     assert corpus.headers["cache-control"] == "no-store"
     assert corpus.json() == {"detail": "published corpus is unavailable"}
     assert unavailable_url not in f"{health.text}{corpus.text}"
+
+
+async def test_bad_password_returns_sanitized_unavailable_and_disposes_resources(
+    test_settings: Settings,
+) -> None:
+    valid_url = make_url(str(test_settings.database_url))
+    assert valid_url.password is not None
+    wrong_password = f"{valid_url.password}-incorrect"
+    unavailable_url = valid_url.set(password=wrong_password).render_as_string(
+        hide_password=False
+    )
+    application = create_app(Settings(database_url=unavailable_url))
+    disposed = Mock()
+
+    async with application.router.lifespan_context(application):
+        resources = application.state.database_resources
+        assert isinstance(resources, DatabaseResources)
+        event.listen(resources.engine.sync_engine, "engine_disposed", disposed)
+        async with AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://test"
+        ) as client:
+            health = await client.get("/healthz")
+            corpus = await client.get("/api/corpus")
+
+    assert health.status_code == 503
+    assert health.json() == {"detail": "database schema is unavailable"}
+    assert corpus.status_code == 503
+    assert corpus.headers["cache-control"] == "no-store"
+    assert corpus.json() == {"detail": "published corpus is unavailable"}
+    assert unavailable_url not in f"{health.text}{corpus.text}"
+    assert wrong_password not in f"{health.text}{corpus.text}"
+    disposed.assert_called_once()
+
+    valid_resources = create_database_resources(test_settings)
+    try:
+        async with valid_resources.session_factory() as session:
+            assert await session.scalar(select(1)) == 1
+    finally:
+        await valid_resources.dispose()
 
 
 async def test_lifespan_disposes_engine_after_failed_request(

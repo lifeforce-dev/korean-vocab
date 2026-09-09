@@ -125,6 +125,33 @@ def test_explicit_asyncpg_ssl_disable_connects_through_psycopg2(
         engine.dispose()
 
 
+def test_seed_cli_sanitizes_bad_password_failure(test_settings: Settings) -> None:
+    valid_url = make_url(str(test_settings.database_url))
+    assert valid_url.password is not None
+    wrong_password = f"{valid_url.password}-incorrect"
+    unavailable_url = valid_url.set(password=wrong_password).render_as_string(
+        hide_password=False
+    )
+    environment = os.environ.copy()
+    environment["DATABASE_URL"] = unavailable_url
+
+    result = subprocess.run(
+        ["k-recall", "seed"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=environment,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "Seed failed: initial seed failed\n"
+    assert "Traceback" not in result.stderr
+    assert unavailable_url not in result.stderr
+    assert wrong_password not in result.stderr
+
+
 def test_seed_cli_sanitizes_closed_port_failure(test_settings: Settings) -> None:
     with socket.socket() as available_port:
         available_port.bind(("127.0.0.1", 0))

@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from typing import cast
 
+# asyncpg 0.31.0 does not ship type stubs.
+from asyncpg import PostgresError  # pyright: ignore[reportMissingTypeStubs]
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -55,7 +57,7 @@ async def check_health(session: AsyncSession) -> None:
     try:
         if not await is_schema_current(session):
             raise StorageUnavailableError("database schema is unavailable")
-    except (OSError, SQLAlchemyError) as error:
+    except (OSError, PostgresError, SQLAlchemyError) as error:
         raise StorageUnavailableError("database schema is unavailable") from error
 
 
@@ -63,7 +65,7 @@ async def read_published_corpus(session: AsyncSession) -> CorpusResponse:
     """Read and validate the published revision as one consistent value."""
     try:
         revision = await get_published_revision(session)
-    except (OSError, SQLAlchemyError) as error:
+    except (OSError, PostgresError, SQLAlchemyError) as error:
         raise StorageUnavailableError("published corpus is unavailable") from error
     if revision is None:
         raise UnseededCorpusError("published corpus is not initialized")
@@ -103,6 +105,6 @@ async def seed_initial_corpus(
                 )
                 state.revision_id = revision.id
             return SeedResult(revision=revision.id, initialized=True)
-        except (OSError, SQLAlchemyError) as error:
+        except (OSError, PostgresError, SQLAlchemyError) as error:
             await session.rollback()
             raise StorageUnavailableError("initial seed failed") from error
