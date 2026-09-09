@@ -71,6 +71,47 @@ CORS is enabled. The server stores only a `SecretStr` digest. Missing or invalid
 server configuration returns 503; missing or incorrect client credentials return
 401 with `WWW-Authenticate: Bearer`.
 
+## Publishing client
+
+Run `k-recall-publish` from the project directory. It reads `.local/publish.env`
+by default; the file must be regular, must not be a symlink, and must have no
+group or other permissions. `KRECALL_URL` and `KRECALL_TOKEN` environment values
+override matching file values. Public `fetch` needs only the URL. Every owner
+command also needs the token. Hosted publishing uses the same variables through
+the existing client-side secret provisioning; keep the token out of command
+arguments and logs.
+
+Fetch a new draft before each edit. Fetch refuses to replace an existing path
+unless `--overwrite` is explicit. The draft contains exactly
+`expected_revision`, `corpus`, and `message`; deletion permission belongs only
+on the command line.
+
+```sh
+source .venv/bin/activate
+k-recall-publish fetch --output draft.json
+k-recall-publish validate draft.json
+k-recall-publish publish draft.json
+k-recall-publish fetch --output verified.json
+k-recall-publish revisions --limit 20
+```
+Validated: unvalidated (illustrative draft paths)
+
+Use `--allow-deletions` on both `validate` and `publish` when the requested edit
+intentionally removes a group or entry. Restore requires an explicit target,
+current expected revision, and message:
+
+```sh
+k-recall-publish restore 3 --expected-revision 7 --message "Restore revision 3"
+```
+Validated: unvalidated (illustrative revision IDs)
+
+All successful commands print one JSON value. Diagnostics use stderr and a
+nonzero status. A conflict reports the current revision; fetch it to a new file,
+reapply only the requested change, then validate again. If `publish` or `restore`
+times out or returns an invalid success response, do not resend it. Fetch to a
+new file and inspect `revisions` first because the server may have committed the
+write.
+
 | Method and path | Request and response |
 | --- | --- |
 | `POST /api/publishing/validate` | `expected_revision`, `corpus`, `message`, optional `allow_deletions` defaulting to false. Checks the entire batch without writing. |
