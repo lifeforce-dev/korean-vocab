@@ -8,38 +8,38 @@ Context:
 Rendered by GET / for full navigation and HTMX refreshes.
 #}
 {% from "components/entry.html" import render_entry %}
-<div id="phrasebook" class="phrasebook" data-revision="{{ revision }}">
+<div id="_reader-phrasebook" class="phrasebook" data-revision="{{ revision }}">
   <header class="bar">
     <div class="bar-inner">
       <div class="bar-controls">
-        <input id="search" class="search" type="search" aria-label="Search" placeholder="Search by sound, Hangul, or meaning" autocomplete="off">
+        <input id="_reader-search" class="search" type="search" aria-label="Search" placeholder="Search by sound, Hangul, or meaning" autocomplete="off">
         <button
           class="refresh-button"
           type="button"
           hx-get="{{ url_for('reader').path }}"
-          hx-target="#phrasebook"
+          hx-target="#_reader-phrasebook"
           hx-swap="outerHTML"
-          hx-indicator="#refresh-indicator"
+          hx-indicator="#_reader-refresh-indicator"
           hx-disabled-elt="this"
-          aria-describedby="refresh-status"
+          aria-describedby="_reader-refresh-status"
         >
           <span>Refresh words</span>
-          <span id="refresh-indicator" class="htmx-indicator">Refreshing...</span>
+          <span id="_reader-refresh-indicator" class="htmx-indicator">Refreshing...</span>
         </button>
       </div>
-      <div id="chips" class="chips" aria-label="Filter by group">
+      <div id="_reader-chips" class="chips" aria-label="Filter by group">
         {% for group, entries in groups_with_entries %}
           <button class="chip" type="button" aria-pressed="false" data-group="{{ group.id }}">
             <span>{{ group.name }}</span><span class="chip-count">{{ entries | length }}</span>
           </button>
         {% endfor %}
       </div>
-      <p id="refresh-status" class="refresh-status" role="status" aria-live="polite"></p>
+      <p id="_reader-refresh-status" class="refresh-status" role="status" aria-live="polite"></p>
     </div>
   </header>
-  <main id="phrasebook-list" class="list" aria-live="polite">
+  <main id="_reader-phrasebook-list" class="list" aria-live="polite">
     {% for group, entries in groups_with_entries %}
-      <section class="group" id="group-{{ group.id }}" data-group="{{ group.id }}">
+      <section class="group" id="_group-{{ group.id }}" data-group="{{ group.id }}">
         <div class="group-head">
           <h2 class="group-name">{{ group.name }}</h2>
           <span class="group-count">{{ entries | length }}</span>
@@ -51,5 +51,5 @@ Rendered by GET / for full navigation and HTMX refreshes.
       </section>
     {% endfor %}
   </main>
-  <script id="phrasebook-snapshot" type="application/json">{{ corpus_snapshot | tojson }}</script>
+  <script id="_reader-phrasebook-snapshot" type="application/json">{{ corpus_snapshot | tojson }}</script>
 </div>

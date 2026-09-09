@@ -31,7 +31,8 @@ async def _publish_fixture(
 
 def _snapshot_from_html(html: str) -> CorpusDocument:
     match = re.search(
-        r'<script id="phrasebook-snapshot" type="application/json">(.*?)</script>',
+        r'<script id="_reader-phrasebook-snapshot" '
+        r'type="application/json">(.*?)</script>',
         html,
         re.DOTALL,
     )
@@ -64,7 +65,7 @@ async def test_navigation_and_htmx_share_one_published_revision(
     assert '<html lang="en">' in full.text
     assert "<!doctype html>" not in partial.text
     assert '<html lang="en">' not in partial.text
-    assert partial.text.count('<div id="phrasebook"') == 1
+    assert partial.text.count('<div id="_reader-phrasebook"') == 1
 
 
 async def test_server_render_preserves_all_tiers_and_approved_content(
@@ -152,7 +153,7 @@ async def test_unknown_groups_render_with_the_css_fallback(
     response = await api_client.get("/")
     styles = await api_client.get("/static/css/styles.css")
 
-    assert 'id="group-new-group" data-group="new-group"' in response.text
+    assert 'id="_group-new-group" data-group="new-group"' in response.text
     assert 'data-entry-id="new-entry" data-group="new-group"' in response.text
     assert "[data-group]" in styles.text
     assert "--group-hue: var(--hue-fallback);" in styles.text

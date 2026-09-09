@@ -17,7 +17,7 @@ function requireElement(root, selector) {
 }
 
 function readSnapshot(root) {
-  const script = requireElement(root, "#phrasebook-snapshot");
+  const script = requireElement(root, "#_reader-phrasebook-snapshot");
   const snapshot = JSON.parse(script.textContent ?? "");
   if (!Array.isArray(snapshot.groups) || !Array.isArray(snapshot.entries)) {
     throw new Error("Phrasebook snapshot has an invalid shape");
@@ -51,9 +51,9 @@ function buildView(root) {
   }
   return {
     articleById,
-    list: requireElement(root, "#phrasebook-list"),
+    list: requireElement(root, "#_reader-phrasebook-list"),
     root,
-    search: requireElement(root, "#search"),
+    search: requireElement(root, "#_reader-search"),
     sectionByGroup,
     snapshot,
   };
@@ -168,7 +168,7 @@ function scrollToEntry(entryId) {
 }
 
 function initializePhrasebook(shouldFollowHash) {
-  const root = document.querySelector("#phrasebook");
+  const root = document.querySelector("#_reader-phrasebook");
   if (!(root instanceof HTMLElement)) {
     throw new Error("Phrasebook root is missing");
   }
@@ -189,14 +189,14 @@ function isEditableTarget(target) {
 }
 
 function showRefreshFailure() {
-  const status = document.querySelector("#refresh-status");
+  const status = document.querySelector("#_reader-refresh-status");
   if (status instanceof HTMLElement) {
     status.textContent = "Refresh failed. The current words are still available.";
   }
 }
 
 document.addEventListener("input", (event) => {
-  if (event.target instanceof HTMLInputElement && event.target.id === "search") {
+  if (event.target instanceof HTMLInputElement && event.target.id === "_reader-search") {
     state.query = event.target.value;
     render();
   }
@@ -243,7 +243,7 @@ document.addEventListener("animationend", (event) => {
 });
 
 document.addEventListener("htmx:afterSwap", (event) => {
-  if (event.target instanceof HTMLElement && event.target.id === "phrasebook") {
+  if (event.target instanceof HTMLElement && event.target.id === "_reader-phrasebook") {
     initializePhrasebook(false);
     currentView?.root.querySelector(".refresh-button")?.focus({ preventScroll: true });
   }
