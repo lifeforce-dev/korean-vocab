@@ -12,6 +12,7 @@ dependencies = [
     "alembic~=1.19.2",
     "asyncpg~=0.31.0",
     "fastapi~=0.141.1",
+    "httpx~=0.28.1",
     "Jinja2~=3.1.6",
     "psycopg2-binary~=2.9.12",
     "pydantic~=2.13.5",
@@ -23,7 +24,6 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "build~=1.6.0",
-    "httpx~=0.28.1",
     "pre-commit~=4.6.2",
     "playwright~=1.62.0",
     "pyright~=1.1.411",
@@ -35,6 +35,7 @@ dev = [
 [project.scripts]
 k-recall = "k_recall.cli:main"
 k-recall-local = "k_recall.local:main"
+k-recall-publish = "k_recall.publish_cli:main"
 
 [tool.setuptools.package-data]
 k_recall = [
