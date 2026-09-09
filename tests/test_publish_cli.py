@@ -490,6 +490,82 @@ def test_unsafe_origins_fail_before_transmission(
     assert requests == 0
 
 
+@pytest.mark.parametrize("port", [0, 65536, 99999])
+def test_out_of_range_ports_fail_owner_command_before_transmission(
+    monkeypatch: pytest.MonkeyPatch,
+    seed_document: CorpusDocument,
+    tmp_path: Path,
+    port: int,
+) -> None:
+    draft = tmp_path / "draft.json"
+    original = _write_draft(draft, 1, seed_document)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KRECALL_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("KRECALL_TOKEN", "owner-token")
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(500, request=request)
+
+    stdout = StringIO()
+    stderr = StringIO()
+    status = main(
+        ["publish", str(draft)],
+        transport=httpx.MockTransport(handler),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert (status, stdout.getvalue(), requests) == (2, "", 0)
+    assert stderr.getvalue() == "KRECALL_URL port must be between 1 and 65535\n"
+    assert draft.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    ("origin", "expected_port"),
+    [
+        ("http://127.0.0.1:1", 1),
+        ("http://127.0.0.1:65535", 65535),
+        ("http://127.0.0.1", None),
+        ("https://example.com", None),
+    ],
+)
+def test_valid_boundary_and_default_ports_reach_owner_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    origin: str,
+    expected_port: int | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KRECALL_URL", origin)
+    monkeypatch.setenv("KRECALL_TOKEN", "owner-token")
+    requests = 0
+
+    def history(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        assert request.url.port == expected_port
+        return httpx.Response(200, json={"revisions": []}, request=request)
+
+    stdout = StringIO()
+    stderr = StringIO()
+    status = main(
+        ["revisions"],
+        transport=httpx.MockTransport(history),
+        stdout=stdout,
+        stderr=stderr,
+    )
+
+    assert (status, stdout.getvalue(), stderr.getvalue(), requests) == (
+        0,
+        '{"revisions":[]}\n',
+        "",
+        1,
+    )
+
+
 def test_redirect_and_malicious_error_never_expose_destination_or_token(
     invoke: Invoke,
     owner_token: str,

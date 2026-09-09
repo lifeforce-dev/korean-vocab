@@ -177,6 +177,8 @@ def _safe_origin(value: str | None) -> httpx.URL:
         port = url.port
     except (httpx.InvalidURL, ValueError) as error:
         raise ClientError("KRECALL_URL is invalid", 2) from error
+    if port is not None and not 1 <= port <= 65535:
+        raise ClientError("KRECALL_URL port must be between 1 and 65535", 2)
     if url.scheme not in {"http", "https"}:
         raise ClientError("KRECALL_URL must use HTTP or HTTPS", 2)
     if not url.host or url.userinfo or url.query or url.fragment:
