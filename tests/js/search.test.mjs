@@ -352,3 +352,62 @@ test("every search path preserves inputs and returns the original entry objects"
     assert.deepEqual(input, before, query);
   }
 });
+
+const parity = JSON.parse(await readFile(
+  new URL("../fixtures/search-parity.json", import.meta.url), "utf8",
+));
+
+test("frozen seed and full ordered results preserve the search contract", () => {
+  assert.deepEqual(parity.corpora.seed, corpus);
+  for (const item of parity.searches) {
+    const input = structuredClone(parity.corpora[item.corpus]);
+    const before = structuredClone(input);
+    const actual = rankEntries(item.query, input.entries, input.groups, item.group_id)
+      .map(({ entry, rank, exact, distance }) => ({ id: entry.id, rank, exact, distance }));
+    assert.deepEqual(actual, item.results, item.name);
+    assert.deepEqual(input, before, item.name);
+  }
+});
+
+test("frozen Unicode normalization and UTF-16 lengths match", () => {
+  for (const item of parity.normalization) {
+    const actual = normalize(item.text);
+    assert.equal(actual, item.normalized, item.name);
+    assert.equal(actual.length, item.utf16_length, item.name);
+  }
+});
+
+test("all Hangul syllables and modern jamo use the complete compatibility tables", () => {
+  const initials = [
+    0x3131, 0x3132, 0x3134, 0x3137, 0x3138, 0x3139, 0x3141, 0x3142, 0x3143,
+    0x3145, 0x3146, 0x3147, 0x3148, 0x3149, 0x314a, 0x314b, 0x314c, 0x314d, 0x314e,
+  ];
+  const finals = [
+    0, 0x3131, 0x3132, 0x3133, 0x3134, 0x3135, 0x3136, 0x3137, 0x3139, 0x313a,
+    0x313b, 0x313c, 0x313d, 0x313e, 0x313f, 0x3140, 0x3141, 0x3142, 0x3144,
+    0x3145, 0x3146, 0x3147, 0x3148, 0x314a, 0x314b, 0x314c, 0x314d, 0x314e,
+  ];
+  for (let initial = 0; initial < initials.length; initial += 1) {
+    for (let medial = 0; medial < 21; medial += 1) {
+      for (let final = 0; final < finals.length; final += 1) {
+        const syllable = String.fromCodePoint(0xac00 + initial * 588 + medial * 28 + final);
+        const expected = String.fromCodePoint(initials[initial], 0x314f + medial)
+          + (final === 0 ? "" : String.fromCodePoint(finals[final]));
+        assert.equal(normalize(syllable), expected);
+        assert.equal(normalize(syllable.normalize("NFD")), expected);
+      }
+    }
+  }
+});
+
+test("frozen OSA values include UTF-16 units and exhaustive short strings", () => {
+  for (const item of parity.osa) {
+    assert.equal(damerauLevenshtein(item.source, item.target), item.distance);
+  }
+  for (const [row, source] of parity.osa_sequences.entries()) {
+    for (const [column, target] of parity.osa_sequences.entries()) {
+      assert.equal(damerauLevenshtein(source, target), parity.osa_distances[row][column],
+        JSON.stringify([source, target]));
+    }
+  }
+});
