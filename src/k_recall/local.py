@@ -71,6 +71,7 @@ class LocalDatabaseManager:
     def init(self) -> None:
         """Initialize, start, and create both project databases without resets."""
         self._verify_postgres_version()
+        self._reject_symlink_components(self._paths.project_root, self._paths.data_dir)
         marker = self._read_marker()
         if self._paths.data_dir.exists() and marker is None:
             raise LocalDatabaseError("refusing an unmarked existing data directory")
@@ -88,15 +89,28 @@ class LocalDatabaseManager:
             self._write_marker("initialized")
         else:
             self._validate_marker(marker)
-            if not (self._paths.data_dir / "PG_VERSION").is_file():
+            self._validate_password_file()
+            state = marker.get("state")
+            if not isinstance(state, str) or state not in {
+                "initializing",
+                "initialized",
+            }:
+                raise LocalDatabaseError("the cluster ownership marker is invalid")
+
+            has_cluster = (self._paths.data_dir / "PG_VERSION").is_file()
+            if state == "initializing" and not has_cluster:
+                if self._port_has_server():
+                    raise LocalDatabaseError(
+                        f"port {self._port} is already in use; choose --port"
+                    )
+                self._initialize_cluster()
+                self._write_marker("initialized")
+            elif not has_cluster:
                 raise LocalDatabaseError(
                     "marked initialization is incomplete; inspect the retained "
                     "data directory"
                 )
-            if not self._paths.password_file.is_file():
-                raise LocalDatabaseError("the marked cluster password file is missing")
-            self._reject_symlink_file(self._paths.password_file)
-            if marker.get("state") != "initialized":
+            elif state == "initializing":
                 self._write_marker("initialized")
 
         self.start()
@@ -153,9 +167,12 @@ class LocalDatabaseManager:
         )
 
     def _initialize_cluster(self) -> None:
-        if self._paths.data_dir.exists() and any(self._paths.data_dir.iterdir()):
+        if self._paths.data_dir.exists() and (
+            not self._paths.data_dir.is_dir() or any(self._paths.data_dir.iterdir())
+        ):
             raise LocalDatabaseError(
-                "incomplete initialization retained a nonempty data directory"
+                "marked initialization is incomplete; inspect the retained "
+                "data directory"
             )
         self._run(
             [
@@ -177,6 +194,11 @@ class LocalDatabaseManager:
             ],
             "PostgreSQL initialization failed; partial state was retained",
         )
+
+    def _validate_password_file(self) -> None:
+        self._reject_symlink_file(self._paths.password_file)
+        if not self._paths.password_file.is_file():
+            raise LocalDatabaseError("the marked cluster password file is missing")
 
     def _create_databases(self) -> None:
         password = self._paths.password_file.read_text(encoding="utf-8").strip()
