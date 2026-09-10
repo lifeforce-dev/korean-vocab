@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import sys
 import tracemalloc
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -1061,7 +1062,7 @@ def _browser_cleanup_record(
     }
 
 
-async def _run_browser_measurements(
+async def run_browser_measurements(
     *,
     size: int,
     fixture: ScaleFixture,
@@ -1113,21 +1114,51 @@ async def _run_browser_measurements(
     try:
         with owned_http_server(application) as base_url:
             current_phase = "preflight"
-            async with owned_browser_page(base_url) as preflight_lifetime:
-                preflight = await _browser_preflight(
-                    preflight_lifetime.page,
-                    base_url,
-                    fixture.near_target_id,
-                    fixture.far_target_id,
-                    revision,
-                    _entry_group_id(fixture, fixture.near_target_id),
-                )
-                await refresh_browser_process_ids(preflight_lifetime)
-            preflight_remaining = wait_for_process_exit(preflight_lifetime.process_ids)
-            cleanup_records.append(
-                _browser_cleanup_record(preflight_lifetime, preflight_remaining)
-            )
-            assert not preflight_remaining
+            preflight_lifetime: OwnedBrowserPage | None = None
+            try:
+                async with owned_browser_page(base_url) as preflight_lifetime:
+                    preflight = await _browser_preflight(
+                        preflight_lifetime.page,
+                        base_url,
+                        fixture.near_target_id,
+                        fixture.far_target_id,
+                        revision,
+                        _entry_group_id(fixture, fixture.near_target_id),
+                    )
+                    await refresh_browser_process_ids(preflight_lifetime)
+            finally:
+                if preflight_lifetime is not None:
+                    active_error = sys.exception()
+                    preflight_remaining = wait_for_process_exit(
+                        preflight_lifetime.process_ids
+                    )
+                    cleanup_records.append(
+                        _browser_cleanup_record(preflight_lifetime, preflight_remaining)
+                    )
+                    lifecycle_errors.extend(
+                        {
+                            "phase": "preflight teardown",
+                            "class": None,
+                            "sample_index": None,
+                            "exception": error,
+                        }
+                        for error in preflight_lifetime.cleanup_errors
+                    )
+                    if preflight_remaining:
+                        survivor_error = (
+                            "owned Chrome processes remain after preflight cleanup: "
+                            f"{preflight_remaining}"
+                        )
+                        if active_error is None:
+                            raise RuntimeError(survivor_error)
+                        lifecycle_errors.append(
+                            {
+                                "phase": "preflight teardown",
+                                "class": None,
+                                "sample_index": None,
+                                "exception": survivor_error,
+                            }
+                        )
             if not bool(preflight["succeeded"]):
                 raise RuntimeError(f"browser preflight failed: {preflight['error']}")
             persist()
@@ -1183,6 +1214,7 @@ async def _run_browser_measurements(
                     current_phase = "teardown"
             finally:
                 if lifetime is not None:
+                    active_error = sys.exception()
                     remaining = wait_for_process_exit(lifetime.process_ids)
                     cleanup_records.append(_browser_cleanup_record(lifetime, remaining))
                     lifecycle_errors.extend(
@@ -1194,6 +1226,21 @@ async def _run_browser_measurements(
                         }
                         for error in lifetime.cleanup_errors
                     )
+                    if remaining:
+                        survivor_error = (
+                            "owned Chrome processes remain after measurement cleanup: "
+                            f"{remaining}"
+                        )
+                        if active_error is None:
+                            raise RuntimeError(survivor_error)
+                        lifecycle_errors.append(
+                            {
+                                "phase": "teardown",
+                                "class": current_class,
+                                "sample_index": current_index,
+                                "exception": survivor_error,
+                            }
+                        )
             current_phase = "server teardown"
         complete = True
         return persist()
@@ -1226,7 +1273,7 @@ async def test_real_chrome_search_matrix(
     seeded = await seed_initial_corpus(
         database_resources.session_factory, fixture.document
     )
-    path = await _run_browser_measurements(
+    path = await run_browser_measurements(
         size=size,
         fixture=fixture,
         revision=seeded.revision,
@@ -1811,7 +1858,7 @@ async def test_browser_failure_persists_completed_samples_and_cleanup(
         "combined": "injected browser preparation failure",
     }[failure_phase]
     with pytest.raises(RuntimeError, match=expected_error):
-        await _run_browser_measurements(
+        await run_browser_measurements(
             size=5_000,
             fixture=fixture,
             revision=seeded.revision,

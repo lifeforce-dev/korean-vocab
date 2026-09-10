@@ -395,6 +395,7 @@ async def owned_browser_page(
     finally:
         active_error = sys.exception()
         cleanup_errors: list[str] = []
+        deferred_base_error: BaseException | None = None
         if context is not None:
             try:
                 await context.close()
@@ -403,26 +404,35 @@ async def owned_browser_page(
                     lifetime.page_closed = page is not None and page.is_closed()
                 if raise_after_context_close:
                     raise RuntimeError("injected error after browser context close")
-            except Exception as error:
+            except BaseException as error:
                 cleanup_errors.append(f"context: {type(error).__name__}: {error}")
+                if not isinstance(error, Exception):
+                    deferred_base_error = error
         if browser is not None:
             try:
                 await browser.close()
                 if lifetime is not None:
                     lifetime.browser_closed = not browser.is_connected()
                     lifetime.page_closed = page is not None and page.is_closed()
-            except Exception as error:
+            except BaseException as error:
                 cleanup_errors.append(f"browser: {type(error).__name__}: {error}")
+                if deferred_base_error is None and not isinstance(error, Exception):
+                    deferred_base_error = error
         try:
             await playwright.stop()
             if lifetime is not None:
                 lifetime.playwright_stopped = True
-        except Exception as error:
+        except BaseException as error:
             cleanup_errors.append(f"playwright: {type(error).__name__}: {error}")
+            if deferred_base_error is None and not isinstance(error, Exception):
+                deferred_base_error = error
         if lifetime is not None:
             lifetime.cleanup_errors = tuple(cleanup_errors)
-        if cleanup_errors and active_error is None:
-            raise RuntimeError("; ".join(cleanup_errors))
+        if active_error is None:
+            if deferred_base_error is not None:
+                raise deferred_base_error
+            if cleanup_errors:
+                raise RuntimeError("; ".join(cleanup_errors))
 
 
 async def refresh_browser_process_ids(lifetime: OwnedBrowserPage) -> None:
