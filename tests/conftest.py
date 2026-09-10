@@ -58,7 +58,6 @@ def test_settings(database_urls: tuple[str, str], owner_token: str) -> Settings:
         database_url=test_database_url,
         test_database_url=test_database_url,
         publish_token_sha256=SecretStr(token_digest(owner_token)),
-        reader_server_search=False,
     )
 
 
@@ -159,7 +158,7 @@ async def api_client(test_settings: Settings) -> AsyncIterator[AsyncClient]:
 
 @pytest.fixture(scope="session")
 def server_search_settings(test_settings: Settings) -> Settings:
-    return test_settings.model_copy(update={"reader_server_search": True})
+    return test_settings
 
 
 @pytest.fixture

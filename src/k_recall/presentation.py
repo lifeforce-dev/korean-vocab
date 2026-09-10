@@ -3,11 +3,10 @@
 import re
 from itertools import groupby
 
-from k_recall.schemas import Entry, Group
 from k_recall.search_repository import GroupSummary
 from k_recall.search_service import SearchMatch
 
-__all__ = ["emphasis_segments", "group_entries", "group_match_runs"]
+__all__ = ["emphasis_segments", "group_match_runs"]
 
 type EmphasisSegment = tuple[str, bool]
 type GroupMatchRun = tuple[GroupSummary, tuple[SearchMatch, ...], str]
@@ -24,16 +23,6 @@ def emphasis_segments(text: str) -> list[EmphasisSegment]:
         for part in _EMPHASIS_PATTERN.split(text)
         if part
     ]
-
-
-def group_entries(
-    groups: list[Group], entries: list[Entry]
-) -> list[tuple[Group, list[Entry]]]:
-    """Pair groups with their entries while preserving corpus order."""
-    entries_by_group: dict[str, list[Entry]] = {group.id: [] for group in groups}
-    for entry in entries:
-        entries_by_group[entry.group].append(entry)
-    return [(group, entries_by_group[group.id]) for group in groups]
 
 
 def group_match_runs(

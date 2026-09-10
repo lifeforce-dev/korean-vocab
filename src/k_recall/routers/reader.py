@@ -8,9 +8,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
 from pydantic import ValidationError
 
-from k_recall.config import Settings
 from k_recall.dependencies import SessionDependency
-from k_recall.presentation import emphasis_segments, group_entries, group_match_runs
+from k_recall.presentation import emphasis_segments, group_match_runs
 from k_recall.schemas import MAX_REVISION
 from k_recall.search_repository import EntryLabel
 from k_recall.search_service import (
@@ -21,7 +20,6 @@ from k_recall.search_service import (
     read_search_page,
     read_search_target,
 )
-from k_recall.service import read_published_corpus
 from k_recall.templating import templates
 
 __all__ = [
@@ -71,9 +69,7 @@ async def reader_endpoint(
     revision: str | None = None,
     refresh: bool = False,
 ) -> Response:
-    """Render the selected legacy or bounded reader representation."""
-    if not _server_search_enabled(request):
-        return await _legacy_response(request, session, hx_request)
+    """Render a bounded reader representation."""
     search_request = _validated_request(
         SearchRequest,
         {
@@ -142,9 +138,7 @@ def is_server_reader_request(request: Request) -> bool:
     """Return whether a request uses a bounded reader HTML representation."""
     route = request.scope.get("route")
     route_name = getattr(route, "name", None)
-    if route_name == "reader_entry":
-        return True
-    return route_name == "reader" and _server_search_enabled(request)
+    return route_name in {"reader", "reader_entry"}
 
 
 def reader_error_response(
@@ -196,35 +190,6 @@ def reader_error_response(
         status_code=status_code,
         headers=READER_HEADERS,
     )
-
-
-async def _legacy_response(
-    request: Request, session: SessionDependency, hx_request: str | None
-) -> Response:
-    published = await read_published_corpus(session)
-    corpus = published.corpus
-    context: dict[str, object] = {
-        "legacy_reader": True,
-        "revision": published.revision,
-        "corpus_snapshot": corpus.model_dump(mode="json", exclude_unset=True),
-        "groups_with_entries": group_entries(corpus.groups, corpus.entries),
-        "entries_by_id": {entry.id: entry for entry in corpus.entries},
-        "emphasis_segments": emphasis_segments,
-    }
-    template_name = (
-        "partials/phrasebook.html" if hx_request == "true" else "pages/phrasebook.html"
-    )
-    return templates.TemplateResponse(
-        request=request,
-        name=template_name,
-        context=context,
-        headers=READER_HEADERS,
-    )
-
-
-def _server_search_enabled(request: Request) -> bool:
-    settings = request.app.state.settings
-    return isinstance(settings, Settings) and settings.reader_server_search
 
 
 def _validated_request[RequestModel: SearchRequest | TargetRequest](

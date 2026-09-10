@@ -3,8 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "lint:css": "stylelint \"src/k_recall/static/css/**/*.css\"",
-    "test": "node --test tests/js/*.test.mjs"
+    "lint:css": "stylelint \"src/k_recall/static/css/**/*.css\""
   },
   "lint-staged": {
     "src/k_recall/static/css/**/*.css": "stylelint"

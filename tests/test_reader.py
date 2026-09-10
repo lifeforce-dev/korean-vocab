@@ -1,6 +1,5 @@
 """Real database tests for the public phrasebook HTML route."""
 
-import json
 import re
 from html import unescape
 from html.parser import HTMLParser
@@ -10,18 +9,16 @@ import pytest
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import delete, event, update
 from sqlalchemy.engine import Connection
-from starlette.requests import Request
 
 from k_recall.config import Settings
 from k_recall.database import DatabaseResources
 from k_recall.main import create_app
 from k_recall.materialization import materialize_revision
 from k_recall.models import PublishedState, RevisionMaterialization
-from k_recall.presentation import emphasis_segments, group_entries
+from k_recall.presentation import emphasis_segments
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
-from k_recall.templating import templates
 
 
 class _ReaderLinks(HTMLParser):
@@ -129,17 +126,6 @@ async def _publish_fixture(
     return revision.id
 
 
-def _snapshot_from_html(html: str) -> CorpusDocument:
-    match = re.search(
-        r'<script id="_reader-phrasebook-snapshot" '
-        r'type="application/json">(.*?)</script>',
-        html,
-        re.DOTALL,
-    )
-    assert match is not None
-    return CorpusDocument.model_validate(json.loads(match.group(1)))
-
-
 async def test_navigation_and_htmx_share_one_published_revision(
     api_client: AsyncClient,
     database_resources: DatabaseResources,
@@ -161,12 +147,15 @@ async def test_navigation_and_htmx_share_one_published_revision(
             "default-src 'self'; script-src 'self'"
         )
         assert f'data-revision="{seeded.revision}"' in response.text
-        assert _snapshot_from_html(response.text) == seed_document
+        assert _rendered_entry_ids(response.text) == [
+            entry.id for entry in seed_document.entries
+        ]
+        assert "_reader-phrasebook-snapshot" not in response.text
     assert "<!doctype html>" in full.text
     assert '<html lang="en">' in full.text
     assert "<!doctype html>" not in partial.text
     assert '<html lang="en">' not in partial.text
-    assert partial.text.count('<div id="_reader-phrasebook"') == 1
+    assert partial.text.count('id="_reader-phrasebook-list"') == 1
 
 
 async def test_server_render_preserves_all_tiers_and_approved_content(
@@ -191,7 +180,7 @@ async def test_server_render_preserves_all_tiers_and_approved_content(
     assert "annotation" not in response.text
 
 
-async def test_content_and_snapshot_escape_markup_and_script_endings(
+async def test_content_escapes_markup_and_script_endings(
     api_client: AsyncClient,
     database_resources: DatabaseResources,
     seed_document: CorpusDocument,
@@ -214,8 +203,7 @@ async def test_content_and_snapshot_escape_markup_and_script_endings(
     assert "&lt;img src=x onerror=alert(2)&gt; *literal*" in response.text
     assert "<em>safe</em>" in response.text
     assert "</script><script>alert" not in response.text
-    assert response.text.count("<script") == 3
-    assert _snapshot_from_html(response.text) == changed
+    assert "_reader-phrasebook-snapshot" not in response.text
 
 
 def test_emphasis_preserves_unmatched_asterisks() -> None:
@@ -226,47 +214,6 @@ def test_emphasis_preserves_unmatched_asterisks() -> None:
     ]
     assert emphasis_segments("*unfinished") == [("*unfinished", False)]
     assert emphasis_segments("*") == [("*", False)]
-
-
-def test_templates_accept_the_prior_reader_context(
-    seed_document: CorpusDocument,
-) -> None:
-    application = create_app()
-    request = Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "scheme": "http",
-            "path": "/",
-            "raw_path": b"/",
-            "query_string": b"",
-            "root_path": "",
-            "headers": [],
-            "server": ("test", 80),
-            "client": ("test", 123),
-            "app": application,
-            "router": application.router,
-        }
-    )
-    context = {
-        "request": request,
-        "revision": 1,
-        "corpus_snapshot": seed_document.model_dump(mode="json", exclude_unset=True),
-        "groups_with_entries": group_entries(
-            seed_document.groups, seed_document.entries
-        ),
-        "entries_by_id": {entry.id: entry for entry in seed_document.entries},
-        "emphasis_segments": emphasis_segments,
-    }
-
-    full = templates.get_template("pages/phrasebook.html").render(context)
-    partial = templates.get_template("partials/phrasebook.html").render(context)
-
-    assert "/static/js/legacy_app.js" in full
-    assert full.count('id="_reader-phrasebook"') == 1
-    assert partial.count('id="_reader-phrasebook"') == 1
-    assert "_reader-phrasebook-snapshot" in full
-    assert "_reader-phrasebook-snapshot" in partial
 
 
 async def test_unknown_groups_render_with_the_css_fallback(
@@ -295,37 +242,10 @@ async def test_unknown_groups_render_with_the_css_fallback(
     response = await api_client.get("/")
     styles = await api_client.get("/static/css/styles.css")
 
-    assert 'id="_group-new-group" data-group="new-group"' in response.text
+    assert re.search(r'id="_group-new-group-\d+" data-group="new-group"', response.text)
     assert 'data-entry-id="new-entry" data-group="new-group"' in response.text
     assert "[data-group]" in styles.text
     assert "--group-hue: var(--hue-fallback);" in styles.text
-
-
-async def test_reader_errors_keep_refresh_cache_headers(
-    api_client: AsyncClient,
-) -> None:
-    for headers in ({}, {"HX-Request": "true"}):
-        response = await api_client.get("/", headers=headers)
-        assert response.status_code == 503
-        _assert_reader_headers(response)
-        assert response.headers["cache-control"] == "no-store"
-        assert response.headers["vary"] == "HX-Request"
-        assert response.json() == {"detail": "published corpus is not initialized"}
-
-
-async def test_legacy_reader_ignores_bounded_route_query_values(
-    api_client: AsyncClient,
-    database_resources: DatabaseResources,
-    seed_document: CorpusDocument,
-) -> None:
-    await seed_initial_corpus(database_resources.session_factory, seed_document)
-
-    response = await api_client.get(
-        "/?page=invalid&limit=0&revision=invalid&q=%00&group=%00"
-    )
-
-    assert response.status_code == 200
-    assert _snapshot_from_html(response.text) == seed_document
 
 
 async def test_vendored_htmx_and_license_are_served(
@@ -727,7 +647,6 @@ async def test_enabled_reader_reports_storage_failure_as_html() -> None:
     application = create_app(
         Settings(
             database_url="postgresql://unused:unused@127.0.0.1:1/k_recall_test",
-            reader_server_search=True,
         )
     )
     async with (

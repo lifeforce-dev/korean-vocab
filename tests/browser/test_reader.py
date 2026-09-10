@@ -1,7 +1,6 @@
 """Browser tests for local search and HTMX reader refreshes."""
 
 import asyncio
-import json
 import logging
 import re
 import socket
@@ -25,7 +24,6 @@ from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument, Notes, Usage
 from k_recall.service import seed_initial_corpus
 from tests.browser_support import LATE_CANCELLED_RESPONSES, hold_reader_responses
-from tests.search_support import fixture_corpus
 
 COLLISION_ENTRY_IDS = (
     "phrasebook-snapshot",
@@ -73,12 +71,6 @@ def _browser_server(settings: Settings) -> Generator[str]:
         with socket.socket() as probe:
             assert probe.connect_ex(("127.0.0.1", port)) != 0
         logger.info("Reader verification stopped: pid=%s port=%s", getpid(), port)
-
-
-@pytest.fixture(scope="module")
-def browser_base_url(test_settings: Settings) -> Iterator[str]:
-    with _browser_server(test_settings) as url:
-        yield url
 
 
 @pytest.fixture(scope="module")
@@ -164,452 +156,50 @@ def _collision_document(seed_document: CorpusDocument) -> CorpusDocument:
     )
 
 
-async def _snapshot_from_page(page: Page) -> CorpusDocument:
-    snapshot_text = await page.locator("#_reader-phrasebook-snapshot").text_content()
-    assert snapshot_text is not None
-    return CorpusDocument.model_validate(json.loads(snapshot_text))
-
-
-async def test_local_search_chips_keyboard_and_related_links_make_no_requests(
-    browser_base_url: str,
+@pytest.mark.parametrize("width", (1200, 380))
+async def test_no_javascript_loaded_page_preserves_content_and_layout(
+    server_browser_url: str,
     database_resources: DatabaseResources,
     seed_document: CorpusDocument,
+    width: int,
 ) -> None:
-    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, seed_document
+    )
 
-    async with _browser_page(browser_base_url) as page:
-        await page.goto("/")
-        await expect(page.locator(".entry")).to_have_count(18)
+    async with _browser_page(
+        server_browser_url,
+        width=width,
+        java_script_enabled=False,
+    ) as page:
+        await page.goto("/#hoksi")
+        assert await page.locator(".entry").evaluate_all(
+            "nodes => nodes.map(node => node.id)"
+        ) == [entry.id for entry in seed_document.entries]
         await expect(page.locator(".group")).to_have_count(7)
         await expect(page.locator(".entry-gloss")).to_have_count(18)
         await expect(page.locator(".usages")).to_have_count(18)
         await expect(page.locator(".notes")).to_have_count(18)
-
-        same_origin_requests: list[str] = []
-
-        def record_request(request_url: str) -> None:
-            if request_url.startswith(f"{browser_base_url}/"):
-                same_origin_requests.append(request_url)
-
-        page.on("request", lambda request: record_request(request.url))
-        search = page.locator("#_reader-search")
-        for query, entry_id in (
-            ("kulonikka", "geureonikka"),
-            ("kudayso", "geuraeseo"),
-            ("hak si dee", "hwaksilhi"),
-            ("kuelyum", "geureom"),
-            ("bekjae", "baejjae"),
-        ):
-            await search.fill(query)
-            await expect(page.locator(".entry").first).to_have_id(entry_id)
-        await expect(page.locator("#baejjae .entry-flag")).to_have_text("best guess")
-
-        geureom_query = next(
-            entry.hangul for entry in seed_document.entries if entry.id == "geureom"
-        )
-        await search.fill(geureom_query)
-        assert await page.locator(".entry").evaluate_all(
-            "nodes => nodes.map(node => node.id)"
-        ) == ["geureom", "geureomyeon"]
-
-        await search.fill("kingdoms")
-        await expect(page.locator(".empty")).to_have_text(
-            "No match for 'kingdoms'. Try a different spelling of how it sounded."
-        )
-
-        await search.fill("exactly")
-        await expect(page.locator(".entry")).to_have_count(2)
-        assert await page.locator(".entry").evaluate_all(
-            "nodes => nodes.map(node => node.id)"
-        ) == ["maja", "geureonikka"]
-        await expect(page.locator("#maja .entry-group")).to_have_text("Reactions")
-        await expect(
-            page.locator('.chip[data-group="reactions"] .chip-count')
-        ).to_have_text("1")
-        await expect(
-            page.locator('.chip[data-group="connectors"] .chip-count')
-        ).to_have_text("1")
-
-        await search.fill("")
-        reactions = page.locator('.chip[data-group="reactions"]')
-        await reactions.click()
-        await expect(reactions).to_have_attribute("aria-pressed", "true")
-        await expect(page.locator(".entry")).to_have_count(3)
-        await reactions.click()
-        await expect(page.locator(".entry")).to_have_count(18)
-
-        await page.locator("body").press("/")
-        await expect(search).to_be_focused()
-        await search.fill("kulonikka")
-        await search.press("Escape")
-        await expect(search).to_have_value("")
-        await expect(search).not_to_be_focused()
-
-        await search.fill("kulonikka")
-        await page.locator('#geureonikka a[href="#geuraeseo"]').click()
-        await expect(search).to_have_value("")
-        await expect(page.locator(".chip[aria-pressed=true]")).to_have_count(0)
-        await expect(page.locator("#geuraeseo")).to_have_class(
-            re.compile(r"\bis-highlighted\b")
-        )
-
-        await search.focus()
-        assert (
-            await search.evaluate("element => getComputedStyle(element).outlineWidth")
-            == "2px"
-        )
-        await page.keyboard.press("Tab")
-        await page.keyboard.press("Tab")
-        connectors = page.locator('.chip[data-group="connectors"]')
-        await expect(connectors).to_be_focused()
-        assert (
-            await connectors.evaluate(
-                "element => getComputedStyle(element).outlineWidth"
-            )
-            == "2px"
-        )
-        for _ in range(7):
-            await page.keyboard.press("Tab")
-        first_link = page.locator('#geureonikka a[href="#geuraeseo"]')
-        await expect(first_link).to_be_focused()
-        assert (
-            await first_link.evaluate(
-                "element => getComputedStyle(element).outlineWidth"
-            )
-            == "2px"
-        )
-
-        assert same_origin_requests == []
-        assert await page.evaluate("window.__cspViolations") == []
-
-
-async def test_filtered_fuzzy_counts_separator_browse_and_unknown_hash(
-    browser_base_url: str,
-    database_resources: DatabaseResources,
-) -> None:
-    await seed_initial_corpus(
-        database_resources.session_factory, fixture_corpus("filtered-fuzzy")
-    )
-
-    async with _browser_page(browser_base_url) as page:
-        await page.goto("/#missing-entry")
-        await expect(page.locator(".entry")).to_have_count(2)
-        same_origin_requests: list[str] = []
-        page.on(
-            "request",
-            lambda request: (
-                same_origin_requests.append(request.url)
-                if request.url.startswith(f"{browser_base_url}/")
-                else None
-            ),
-        )
-        search = page.locator("#_reader-search")
-        later = page.locator('.chip[data-group="later"]')
-        await search.fill("needle")
-        await expect(page.locator(".entry")).to_have_count(1)
-        await expect(page.locator(".entry")).to_have_id("direct")
-        await later.click()
-        await expect(page.locator(".entry")).to_have_count(1)
-        await expect(page.locator(".entry")).to_have_id("fuzzy")
-        await expect(later).to_have_attribute("aria-pressed", "true")
-        await expect(later.locator(".chip-count")).to_have_text("0")
-        await expect(
-            page.locator('.chip[data-group="earlier"] .chip-count')
-        ).to_have_text("1")
-
-        await page.evaluate("window.location.hash = 'another-missing-entry'")
-        await expect(page).to_have_url(re.compile(r"/#another-missing-entry$"))
-        await expect(search).to_have_value("needle")
-        await expect(later).to_have_attribute("aria-pressed", "true")
-        await expect(page.locator(".entry")).to_have_id("fuzzy")
-        await expect(page.locator(".is-highlighted")).to_have_count(0)
-
-        separators = " -'\u2019"
-        await search.fill(separators)
-        await expect(search).to_have_value(separators)
-        await expect(later).to_have_attribute("aria-pressed", "true")
-        await expect(page.locator(".results")).to_have_count(0)
-        await expect(page.locator(".group")).to_have_count(1)
-        await expect(page.locator(".entry")).to_have_id("fuzzy")
-        await expect(later.locator(".chip-count")).to_have_text("1")
-        await expect(page.locator(".group-count")).to_have_text("1")
-        assert same_origin_requests == []
-        assert await page.evaluate("window.__cspViolations") == []
-
-
-async def test_schema_valid_collision_ids_keep_reader_behavior_and_public_hashes(
-    browser_base_url: str,
-    database_resources: DatabaseResources,
-    seed_document: CorpusDocument,
-) -> None:
-    initial = _collision_document(seed_document)
-    await _publish_fixture(database_resources, initial, "Initial collision fixture")
-
-    async with _browser_page(browser_base_url) as page:
-        page_errors: list[str] = []
-        page.on("pageerror", lambda error: page_errors.append(str(error)))
-        await page.goto("/#phrasebook-snapshot")
-
-        target = page.locator("#phrasebook-snapshot")
-        await expect(target).to_have_class(re.compile(r"\bis-highlighted\b"))
-        target_top = await target.evaluate(
-            "element => element.getBoundingClientRect().top"
-        )
-        bar_bottom = await page.locator(".bar").evaluate(
-            "element => element.getBoundingClientRect().bottom"
-        )
-        assert target_top >= bar_bottom - 1
-        rendered_ids = await page.locator("[id]").evaluate_all(
-            "nodes => nodes.map(node => node.id)"
-        )
-        assert len(rendered_ids) == len(set(rendered_ids))
-        assert await _snapshot_from_page(page) == initial
-
-        same_origin_requests: list[str] = []
-        page.on(
-            "request",
-            lambda request: (
-                same_origin_requests.append(request.url)
-                if request.url == f"{browser_base_url}/"
-                else None
-            ),
-        )
-        search = page.locator("#_reader-search")
-        shared_group = page.locator('.chip[data-group="shared-id"]')
-        await search.fill("collision")
-        await expect(page.locator(".entry")).to_have_count(len(COLLISION_ENTRY_IDS))
-        await expect(shared_group.locator(".chip-count")).to_have_text(
-            str(len(COLLISION_ENTRY_IDS))
-        )
-        await shared_group.click()
-        await expect(shared_group).to_have_attribute("aria-pressed", "true")
-        await expect(page.locator(".entry")).to_have_count(len(COLLISION_ENTRY_IDS))
-
-        await search.fill("exactly")
-        await page.locator('.chip[data-group="reactions"]').click()
-        await expect(page.locator("#maja")).to_be_visible()
-        await page.locator('#maja a[href="#phrasebook-snapshot"]').click()
-        await expect(search).to_have_value("")
-        await expect(page.locator(".chip[aria-pressed=true]")).to_have_count(0)
-        await expect(target).to_be_visible()
-        await expect(target).to_have_class(re.compile(r"\bis-highlighted\b"))
-        target_top = await target.evaluate(
-            "element => element.getBoundingClientRect().top"
-        )
-        bar_bottom = await page.locator(".bar").evaluate(
-            "element => element.getBoundingClientRect().bottom"
-        )
-        assert target_top >= bar_bottom - 1
-        assert same_origin_requests == []
-
-        await search.fill("collision")
-        await shared_group.click()
-        refreshed = initial.model_copy(deep=True)
-        refreshed_target = next(
-            entry for entry in refreshed.entries if entry.id == "phrasebook-snapshot"
-        )
-        refreshed_target.gloss = "collision snapshot refreshed"
-        refreshed = CorpusDocument.model_validate(
-            refreshed.model_dump(mode="json", exclude_unset=True)
-        )
-        refreshed_revision = await _publish_fixture(
-            database_resources, refreshed, "Refreshed collision fixture"
-        )
-
-        await page.locator(".refresh-button").click()
-        await expect(page.locator("#_reader-phrasebook")).to_have_attribute(
-            "data-revision", str(refreshed_revision)
-        )
-        await expect(page.locator("#_reader-search")).to_have_value("collision")
-        await expect(page.locator('.chip[data-group="shared-id"]')).to_have_attribute(
-            "aria-pressed", "true"
-        )
-        assert await _snapshot_from_page(page) == refreshed
-
-        refreshed_again = refreshed.model_copy(deep=True)
-        refreshed_again_target = next(
-            entry
-            for entry in refreshed_again.entries
-            if entry.id == "phrasebook-snapshot"
-        )
-        refreshed_again_target.gloss = "collision snapshot refreshed twice"
-        refreshed_again = CorpusDocument.model_validate(
-            refreshed_again.model_dump(mode="json", exclude_unset=True)
-        )
-        repeated_revision = await _publish_fixture(
-            database_resources, refreshed_again, "Repeated collision fixture"
-        )
-
-        await page.locator(".refresh-button").click()
-        await expect(page.locator("#_reader-phrasebook")).to_have_attribute(
-            "data-revision", str(repeated_revision)
-        )
-        assert await _snapshot_from_page(page) == refreshed_again
-        await page.locator("#_reader-search").fill("snapshot refreshed twice")
-        await expect(page.locator(".entry")).to_have_count(1)
-        await expect(page.locator("#phrasebook-snapshot .entry-gloss")).to_have_text(
-            "collision snapshot refreshed twice"
-        )
-        await page.locator("#_reader-search").fill("")
-        await page.locator('.chip[data-group="shared-id"]').click()
-        rendered_ids = await page.locator("[id]").evaluate_all(
-            "nodes => nodes.map(node => node.id)"
-        )
-        assert len(rendered_ids) == len(set(rendered_ids))
-        assert same_origin_requests == [f"{browser_base_url}/"] * 2
-        assert page_errors == []
-        assert await page.evaluate("window.__cspViolations") == []
-
-    async with _browser_page(
-        browser_base_url,
-        java_script_enabled=False,
-    ) as page:
-        await page.goto("/#phrasebook-snapshot")
-        await expect(page.locator("#phrasebook-snapshot")).to_be_in_viewport()
-        await page.goto("/#hoksi")
         await expect(page.locator("#hoksi")).to_be_in_viewport()
-        await page.goto("/")
-        await page.locator('#maja a[href="#phrasebook-snapshot"]').click()
-        await expect(page).to_have_url(re.compile(r"/#phrasebook-snapshot$"))
-        await expect(page.locator("#phrasebook-snapshot")).to_be_in_viewport()
-
-
-async def test_hash_mobile_layout_and_reduced_motion(
-    browser_base_url: str,
-    database_resources: DatabaseResources,
-    seed_document: CorpusDocument,
-) -> None:
-    await seed_initial_corpus(database_resources.session_factory, seed_document)
-
-    async with _browser_page(
-        browser_base_url,
-        width=380,
-        reduced_motion="reduce",
-    ) as page:
-        await page.goto("/#hoksi")
-        target = page.locator("#hoksi")
-        await expect(target).to_have_class(re.compile(r"\bis-highlighted\b"))
-        assert (
-            await target.evaluate("element => getComputedStyle(element).animationName")
-            == "none"
-        )
         assert await page.evaluate(
             "document.documentElement.scrollWidth <= window.innerWidth"
         )
-        first_usage = page.locator(".usage").first
-        assert (
-            await first_usage.evaluate("element => getComputedStyle(element).display")
-            == "grid"
-        )
         for selector in (".entry-gloss", ".usages", ".notes"):
             await expect(page.locator(f"#hoksi {selector}")).to_be_visible()
-        await expect(target).not_to_have_class(
-            re.compile(r"\bis-highlighted\b"), timeout=3000
-        )
-        assert await page.evaluate("window.__cspViolations") == []
+        await page.emulate_media(media="print")
+        for selector in (".entry-gloss", ".usages", ".notes"):
+            await expect(page.locator(f"#hoksi {selector}")).to_be_visible()
 
-
-async def test_refresh_replaces_html_and_snapshot_and_recovers_from_failure(
-    browser_base_url: str,
-    database_resources: DatabaseResources,
-    seed_document: CorpusDocument,
-) -> None:
-    await seed_initial_corpus(database_resources.session_factory, seed_document)
-
-    async with _browser_page(browser_base_url) as page:
-        await page.goto("/")
-        search = page.locator("#_reader-search")
-        reactions = page.locator('.chip[data-group="reactions"]')
-        await search.fill("exactly")
-        await reactions.click()
-
-        changed = seed_document.model_copy(deep=True)
-        maja = next(entry for entry in changed.entries if entry.id == "maja")
-        maja.gloss = "right, exactly, updated"
-        first_revision = await _publish_fixture(
-            database_resources, changed, "First browser refresh"
+        related = page.locator("#geureonikka a.entry-link").first
+        await expect(related).to_have_attribute(
+            "href", f"/entries/geuraeseo?revision={seeded.revision}#geuraeseo"
         )
-
-        same_origin_requests: list[str] = []
-        page.on(
-            "request",
-            lambda request: (
-                same_origin_requests.append(request.url)
-                if request.url == f"{browser_base_url}/"
-                else None
-            ),
+        await related.click()
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator("#geuraeseo")).to_be_visible()
+        await expect(page).to_have_url(
+            re.compile(rf"/entries/geuraeseo\?revision={seeded.revision}#geuraeseo$")
         )
-        refresh = page.locator(".refresh-button")
-        await refresh.click()
-        await expect(page.locator("#_reader-phrasebook")).to_have_attribute(
-            "data-revision", str(first_revision)
-        )
-        await expect(page.locator("#_reader-search")).to_have_value("exactly")
-        await expect(page.locator('.chip[data-group="reactions"]')).to_have_attribute(
-            "aria-pressed", "true"
-        )
-        await expect(page.locator("#maja .entry-gloss")).to_have_text(
-            "right, exactly, updated"
-        )
-        snapshot = await _snapshot_from_page(page)
-        snapshot_maja = next(entry for entry in snapshot.entries if entry.id == "maja")
-        assert snapshot_maja.gloss == "right, exactly, updated"
-
-        await page.route(
-            f"{browser_base_url}/",
-            lambda route: route.abort(),
-            times=1,
-        )
-        await page.locator(".refresh-button").click()
-        await expect(page.locator("#_reader-refresh-status")).to_have_text(
-            "Refresh failed. The current words are still available."
-        )
-        await expect(page.locator("#maja .entry-gloss")).to_have_text(
-            "right, exactly, updated"
-        )
-        await expect(page.locator(".refresh-button")).to_be_enabled()
-
-        changed_again = changed.model_copy(deep=True)
-        maja_again = next(
-            entry for entry in changed_again.entries if entry.id == "maja"
-        )
-        maja_again.gloss = "right, exactly, refreshed twice"
-        second_revision = await _publish_fixture(
-            database_resources, changed_again, "Second browser refresh"
-        )
-        await page.locator(".refresh-button").click()
-        await expect(page.locator("#_reader-phrasebook")).to_have_attribute(
-            "data-revision", str(second_revision)
-        )
-        await expect(page.locator("#maja .entry-gloss")).to_have_text(
-            "right, exactly, refreshed twice"
-        )
-
-        await page.locator("#_reader-search").fill("bekjae")
-        await page.locator('.chip[data-group="slang"]').click()
-        without_slang = changed_again.model_copy(deep=True)
-        without_slang.groups = [
-            group for group in without_slang.groups if group.id != "slang"
-        ]
-        without_slang.entries = [
-            entry for entry in without_slang.entries if entry.group != "slang"
-        ]
-        removed_revision = await _publish_fixture(
-            database_resources, without_slang, "Remove active browser group"
-        )
-        await page.locator(".refresh-button").click()
-        await expect(page.locator("#_reader-phrasebook")).to_have_attribute(
-            "data-revision", str(removed_revision)
-        )
-        await expect(page.locator("#_reader-search")).to_have_value("bekjae")
-        await expect(page.locator('.chip[data-group="slang"]')).to_have_count(0)
-        await expect(page.locator(".chip[aria-pressed=true]")).to_have_count(0)
-        await expect(page.locator(".empty")).to_have_text(
-            "No match for 'bekjae'. Try a different spelling of how it sounded."
-        )
-
-        assert same_origin_requests == [f"{browser_base_url}/"] * 4
-        assert await page.evaluate("window.__cspViolations") == []
 
 
 async def test_server_search_coalesces_ime_and_keeps_caret_keyboard_and_group(

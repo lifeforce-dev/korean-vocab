@@ -1,6 +1,3 @@
-{% if corpus_snapshot is defined %}
-  {% include "partials/phrasebook_legacy.html" %}
-{% else %}
 {#
 Context:
 - revision: int for the rendered published revision.
@@ -45,4 +42,3 @@ Rendered by GET / for full bounded navigation.
   </header>
   {% include "partials/entry_list.html" %}
 </div>
-{% endif %}
