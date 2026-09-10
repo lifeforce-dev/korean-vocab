@@ -53,6 +53,7 @@ k_recall = [
 addopts = "--import-mode=importlib"
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["search_performance: opt-in real search scale measurements"]
 
 [tool.pyright]
 include = ["src", "tests"]

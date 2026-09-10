@@ -1,0 +1,1382 @@
+"""Opt-in real Postgres, HTTP, and Chrome search measurements."""
+
+import asyncio
+import re
+import tracemalloc
+from collections.abc import Generator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from importlib.metadata import version
+from threading import Event
+from time import perf_counter_ns
+from typing import Any, cast
+from unittest.mock import patch as mock_patch
+
+import httpx
+import pytest
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Page, async_playwright
+from sqlalchemy import event, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.ext.asyncio import AsyncSession
+
+import k_recall.search_service as search_service_module
+from k_recall.config import Settings
+from k_recall.database import DatabaseResources
+from k_recall.main import create_app
+from k_recall.search_repository import SearchHead
+from k_recall.search_service import (
+    SearchRequest,
+    TargetRequest,
+    read_search_page,
+    read_search_target,
+)
+from k_recall.service import seed_initial_corpus
+from tests.performance.support import (
+    Measurement,
+    distribution,
+    elapsed_ms,
+    environment_record,
+    instrumented_http_server,
+    owned_http_server,
+    write_artifact,
+)
+from tests.scale_fixtures import (
+    MAX_PUBLICATION_BYTES,
+    ScaleFixture,
+    build_scale_fixture,
+    build_stress_fixture,
+    compact_publication_bytes,
+    scale_entry_id,
+)
+from tests.search_support import rank_fixture
+
+pytestmark = pytest.mark.search_performance
+
+_ARTICLE_PATTERN = re.compile(r'data-entry-id="([^"]+)"')
+_REVISION_PATTERN = re.compile(r'data-revision="(\d+)"')
+_WARMUPS = 20
+_MEASURED = 200
+
+type Sample = dict[str, Any]
+type Registry = dict[str, Sample]
+
+
+@dataclass(frozen=True, slots=True)
+class QueryCase:
+    """Describe one class-specific HTTP measurement."""
+
+    name: str
+    path: str
+    parameters: tuple[tuple[str, str], ...]
+    expected_ids: tuple[str, ...]
+    kind: str
+
+
+def _page_ids(size: int, page: int, limit: int = 30) -> tuple[str, ...]:
+    ordered = sorted(range(size), key=lambda index: (_group_ordinal(index), index))
+    start = (page - 1) * limit
+    return tuple(scale_entry_id(index) for index in ordered[start : start + limit])
+
+
+def _group_ordinal(index: int) -> int:
+    return (0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7)[index % 11]
+
+
+def _query_cases(fixture: ScaleFixture, size: int) -> tuple[QueryCase, ...]:
+    last_page = (size + 29) // 30
+
+    def oracle_ids(query: str, page: int = 1) -> tuple[str, ...]:
+        start = (page - 1) * 30
+        matches = rank_fixture(query, fixture.document)
+        return tuple(match["id"] for match in matches[start : start + 30])
+
+    one_jamo_ids = oracle_ids("\u3131")
+    two_jamo_ids = oracle_ids("\u3131\u314f")
+    fuzzy_transposition_ids = oracle_ids("abced")
+    fuzzy_page_two = oracle_ids("abcdf", page=2)
+    return (
+        QueryCase("empty-browse", "/", (), _page_ids(size, 1), "direct"),
+        QueryCase(
+            "exact-spelling",
+            "/",
+            (("q", "gadeun"),),
+            (fixture.exact_id, fixture.substring_id),
+            "direct",
+        ),
+        QueryCase(
+            "substring",
+            "/",
+            (("q", "gade"),),
+            (fixture.exact_id, fixture.substring_id),
+            "direct",
+        ),
+        QueryCase("broad", "/", (("q", "a"),), _page_ids(size, 1), "direct"),
+        QueryCase("one-unit-jamo", "/", (("q", "\u3131"),), one_jamo_ids, "direct"),
+        QueryCase(
+            "two-unit-jamo",
+            "/",
+            (("q", "\u3131\u314f"),),
+            two_jamo_ids,
+            "direct",
+        ),
+        QueryCase("no-hit", "/", (("q", "zzzzzzz"),), (), "fuzzy"),
+        QueryCase(
+            "fuzzy-transposition",
+            "/",
+            (("q", "abced"),),
+            fuzzy_transposition_ids,
+            "fuzzy",
+        ),
+        QueryCase("first-page", "/", (("page", "1"),), _page_ids(size, 1), "direct"),
+        QueryCase(
+            "final-page",
+            "/",
+            (("page", str(last_page)),),
+            _page_ids(size, last_page),
+            "direct",
+        ),
+        QueryCase(
+            "out-of-range-page",
+            "/",
+            (("page", str(last_page + 1)),),
+            (),
+            "direct",
+        ),
+        QueryCase(
+            "late-fuzzy-page",
+            "/",
+            (("q", "abcdf"), ("page", "2")),
+            fuzzy_page_two,
+            "fuzzy",
+        ),
+        QueryCase(
+            "near-target",
+            f"/entries/{fixture.near_target_id}",
+            (),
+            (fixture.near_target_id,),
+            "target",
+        ),
+        QueryCase(
+            "far-target",
+            f"/entries/{fixture.far_target_id}",
+            (),
+            (fixture.far_target_id,),
+            "target",
+        ),
+    )
+
+
+async def _request_sample(
+    client: httpx.AsyncClient,
+    registry: Registry | None,
+    case: QueryCase,
+    revision: int,
+    measurement_id: str,
+) -> tuple[Sample, tuple[str, ...]]:
+    started = perf_counter_ns()
+    response: httpx.Response | None = None
+    request_error: str | None = None
+    try:
+        headers = {"HX-Request": "true"}
+        if registry is not None:
+            headers["X-Search-Measurement"] = measurement_id
+        response = await client.get(
+            case.path, params=dict(case.parameters), headers=headers
+        )
+    except httpx.HTTPError as error:
+        request_error = f"{type(error).__name__}: {error}"
+    duration_ms = elapsed_ms(started)
+    probe = registry.pop(measurement_id, {}) if registry is not None else {}
+    statements_value = probe.pop("statements", [])
+    statements = tuple(
+        str(statement)
+        for statement in (
+            cast("list[object]", statements_value)
+            if isinstance(statements_value, list)
+            else []
+        )
+    )
+    errors: list[str] = []
+    if request_error is not None:
+        errors.append(request_error)
+    if response is not None:
+        found_ids = tuple(_ARTICLE_PATTERN.findall(response.text))
+        revision_match = _REVISION_PATTERN.search(response.text)
+        if response.status_code != 200:
+            errors.append(f"status {response.status_code}")
+        if found_ids != case.expected_ids:
+            errors.append(f"entry IDs {found_ids!r}, expected {case.expected_ids!r}")
+        if revision_match is None or int(revision_match.group(1)) != revision:
+            errors.append("response revision did not match the published head")
+        maximum_bytes = 32 * 1024 if case.kind == "target" else 200 * 1024
+        if len(response.content) > maximum_bytes:
+            errors.append(
+                f"response was {len(response.content)} bytes, above {maximum_bytes}"
+            )
+    select_ceiling = {"target": 6, "direct": 8, "fuzzy": 9}[case.kind]
+    if int(probe.get("select_count", 0)) > select_ceiling:
+        errors.append(f"SELECT count {probe['select_count']} exceeded {select_ceiling}")
+    if int(probe.get("identity_rows", 0)) > 31:
+        errors.append(f"selected {probe['identity_rows']} parent identities")
+    if any("content_revision.corpus" in statement for statement in statements):
+        errors.append("request selected content_revision.corpus")
+    sample: Sample = {
+        "duration_ms": duration_ms,
+        "succeeded": not errors,
+        "status": response.status_code if response is not None else None,
+        "response_bytes": len(response.content) if response is not None else 0,
+        "error": "; ".join(errors) if errors else None,
+        **probe,
+    }
+    return sample, statements
+
+
+def _metric_distribution(samples: list[Sample], field: str) -> dict[str, object]:
+    converted = [
+        Measurement(
+            duration_ms=float(sample.get(field, 0.0)),
+            succeeded=bool(sample["succeeded"]),
+            status=int(sample["status"]) if sample["status"] is not None else None,
+            response_bytes=int(sample["response_bytes"]),
+            error=str(sample["error"]) if sample["error"] is not None else None,
+        )
+        for sample in samples
+    ]
+    return distribution(converted)
+
+
+def _summary_number(summary: dict[str, object], name: str) -> float:
+    value = summary.get(name)
+    return float(value) if isinstance(value, int | float) else float("inf")
+
+
+async def _measure_http_case(
+    client: httpx.AsyncClient,
+    registry: Registry | None,
+    case: QueryCase,
+    revision: int,
+) -> tuple[dict[str, object], list[str]]:
+    statements: set[str] = set()
+
+    async def sample(phase: str, index: int) -> Sample:
+        measurement_id = f"{case.name}-{phase}-{index}"
+        result, executed = await _request_sample(
+            client, registry, case, revision, measurement_id
+        )
+        statements.update(executed)
+        return result
+
+    first = await sample("first", 0)
+    warmups = [await sample("warmup", index) for index in range(_WARMUPS)]
+    measured = [await sample("measured", index) for index in range(_MEASURED)]
+    summary = _metric_distribution(measured, "duration_ms")
+    limits = {
+        "direct": (150.0, 300.0),
+        "target": (100.0, 200.0),
+        "fuzzy": (300.0, 600.0),
+    }[case.kind]
+    failures: list[str] = []
+    if summary.get("errors"):
+        failures.append(f"{case.name}: {summary['errors']} measured errors")
+    if _summary_number(summary, "p95_ms") > limits[0]:
+        failures.append(f"{case.name}: p95 exceeded {limits[0]} ms")
+    if _summary_number(summary, "p99_ms") > limits[1]:
+        failures.append(f"{case.name}: p99 exceeded {limits[1]} ms")
+    return (
+        {
+            "class": case.name,
+            "kind": case.kind,
+            "path": case.path,
+            "parameters": dict(case.parameters),
+            "expected_ids": case.expected_ids,
+            "first_request": first,
+            "warmups": warmups,
+            "measured": measured,
+            "http_summary": summary,
+            "budgets_ms": {"p95": limits[0], "p99": limits[1]},
+        },
+        failures,
+    )
+
+
+async def _measure_diagnostic_case(
+    client: httpx.AsyncClient,
+    registry: Registry,
+    case: QueryCase,
+    revision: int,
+) -> tuple[dict[str, object], list[str]]:
+    samples: list[Sample] = []
+    statements: set[str] = set()
+    for index in range(20):
+        sample, executed = await _request_sample(
+            client, registry, case, revision, f"diagnostic-{case.name}-{index}"
+        )
+        samples.append(sample)
+        statements.update(executed)
+    failures = [
+        f"{case.name}: diagnostic request {index} failed: {sample['error']}"
+        for index, sample in enumerate(samples)
+        if not bool(sample["succeeded"])
+    ]
+    return (
+        {
+            "class": case.name,
+            "requests": samples,
+            "sql_ms": _metric_distribution(samples, "sql_ms"),
+            "matching_cpu_ms": _metric_distribution(samples, "matching_cpu_ms"),
+            "candidate_stream_wall_ms": _metric_distribution(
+                samples, "candidate_stream_wall_ms"
+            ),
+            "template_ms": _metric_distribution(samples, "template_ms"),
+            "maximum_select_count": max(
+                int(item.get("select_count", 0)) for item in samples
+            ),
+            "maximum_candidate_count": max(
+                int(item.get("candidate_count", 0)) for item in samples
+            ),
+            "maximum_identity_rows": max(
+                int(item.get("identity_rows", 0)) for item in samples
+            ),
+            "unique_sql": sorted(statements),
+        },
+        failures,
+    )
+
+
+async def _five_reader_sample(
+    client: httpx.AsyncClient,
+    registry: Registry | None,
+    revision: int,
+    expected_ids: tuple[str, ...],
+    *,
+    warmup_count: int,
+    measured_count: int,
+) -> dict[str, object]:
+    case = QueryCase(
+        "five-reader-exact", "/", (("q", "gadeun"),), expected_ids, "direct"
+    )
+
+    async def group(phase: str, group_index: int) -> Sample:
+        started = perf_counter_ns()
+        results = await asyncio.gather(
+            *(
+                _request_sample(
+                    client,
+                    registry,
+                    case,
+                    revision,
+                    f"concurrent-{phase}-{group_index}-{reader_index}",
+                )
+                for reader_index in range(5)
+            )
+        )
+        samples = [sample for sample, _ in results]
+        return {
+            "duration_ms": elapsed_ms(started),
+            "concurrency": 5,
+            "succeeded": all(bool(sample["succeeded"]) for sample in samples),
+            "samples": samples,
+        }
+
+    warmups = [await group("warmup", index) for index in range(warmup_count)]
+    groups = [await group("measured", index) for index in range(measured_count)]
+    durations = [
+        Measurement(float(item["duration_ms"]), bool(item["succeeded"]), 200, 0)
+        for item in groups
+    ]
+    reader_samples: list[Sample] = []
+    for item in groups:
+        reader_samples.extend(cast("list[Sample]", item["samples"]))
+    return {
+        "class": "exact-spelling",
+        "concurrency": 5,
+        "warmups": warmups,
+        "groups": groups,
+        "batch_summary": distribution(durations),
+        "reader_summary": _metric_distribution(reader_samples, "duration_ms"),
+    }
+
+
+async def _preflight_cases(
+    client: httpx.AsyncClient,
+    registry: Registry | None,
+    cases: tuple[QueryCase, ...],
+    revision: int,
+) -> list[Sample]:
+    results: list[Sample] = []
+    for index, case in enumerate(cases):
+        sample, statements = await _request_sample(
+            client, registry, case, revision, f"preflight-{index}"
+        )
+        results.append(
+            {"class": case.name, "sample": sample, "sql": sorted(set(statements))}
+        )
+    return results
+
+
+async def _after_paint_ms(page: Page) -> float:
+    value = await page.evaluate("() => window.__searchMeasurementResult")
+    if not isinstance(value, int | float):
+        raise TypeError("browser paint duration must be numeric")
+    return float(value)
+
+
+async def _install_browser_timer(page: Page) -> None:
+    await page.evaluate(
+        """() => {
+            window.__searchMeasurementStart = 0;
+            document.querySelector('#_reader-search').addEventListener(
+                'input',
+                () => { window.__searchMeasurementStart = performance.now(); },
+                {capture: true},
+            );
+            document.addEventListener(
+                'click',
+                event => {
+                    if (event.target.closest('a.entry-link')) {
+                        window.__searchMeasurementStart = performance.now();
+                    }
+                },
+                {capture: true},
+            );
+        }"""
+    )
+
+
+async def _arm_browser_completion(
+    page: Page, *, query: str | None = None, target_id: str | None = None
+) -> None:
+    await page.evaluate(
+        """({query, targetId}) => {
+            window.__searchMeasurementStart = 0;
+            window.__searchMeasurementResult = new Promise(resolve => {
+                const check = () => {
+                    const result = document.querySelector('#_reader-phrasebook-list');
+                    const target = targetId ? document.getElementById(targetId) : null;
+                    const bar = document.querySelector('.bar');
+                    const queryReady = query !== null
+                        && result?.dataset.query === query
+                        && [...result.querySelectorAll('article[data-entry-id]')]
+                            .map(entry => entry.dataset.entryId).join(',') === 'w0,w1';
+                    const targetReady = target !== null
+                        && result?.dataset.targetId === targetId
+                        && target === document.activeElement
+                        && target.getBoundingClientRect().top
+                            >= bar.getBoundingClientRect().bottom - 1
+                        && target.getBoundingClientRect().bottom > 0
+                        && target.getBoundingClientRect().top < innerHeight;
+                    if (window.__searchMeasurementStart > 0
+                            && (queryReady || targetReady)) {
+                        requestAnimationFrame(() => requestAnimationFrame(() => {
+                            const duration = performance.now()
+                                - window.__searchMeasurementStart;
+                            resolve(duration);
+                        }));
+                        return;
+                    }
+                    requestAnimationFrame(check);
+                };
+                requestAnimationFrame(check);
+            });
+        }""",
+        {"query": query, "targetId": target_id},
+    )
+
+
+async def _prepare_browser_page(page: Page, near_target_id: str) -> None:
+    await page.goto("/")
+    await page.wait_for_selector(f"#{near_target_id}")
+    await _install_browser_timer(page)
+
+
+async def _input_action(page: Page) -> Measurement:
+    try:
+        search = page.locator("#_reader-search")
+        if await search.input_value():
+            await search.fill("")
+            await page.wait_for_function(
+                """() => document.querySelector(
+                    '#_reader-phrasebook-list'
+                ).dataset.query === ''"""
+            )
+        await _arm_browser_completion(page, query="gadeun")
+        await search.fill("gadeun")
+        await page.wait_for_function(
+            """() => {
+                const result = document.querySelector('#_reader-phrasebook-list');
+                return result.dataset.query === 'gadeun'
+                    && [...result.querySelectorAll('article[data-entry-id]')]
+                        .map(entry => entry.dataset.entryId).join(',') === 'w0,w1';
+            }"""
+        )
+        duration_ms = await asyncio.wait_for(_after_paint_ms(page), timeout=30)
+        return Measurement(duration_ms, True, 200, 0)
+    except (PlaywrightError, TimeoutError) as error:
+        return Measurement(0.0, False, None, 0, f"{type(error).__name__}: {error}")
+
+
+async def _click_action(
+    page: Page, near_target_id: str, far_target_id: str
+) -> Measurement:
+    try:
+        await _arm_browser_completion(page, target_id=far_target_id)
+        await page.locator(f"#{near_target_id} a.entry-link").click()
+        await page.wait_for_function(
+            """target => {
+                const result = document.querySelector('#_reader-phrasebook-list');
+                const entry = document.getElementById(target);
+                return result.dataset.targetId === target
+                    && entry === document.activeElement;
+            }""",
+            arg=far_target_id,
+        )
+        duration_ms = await asyncio.wait_for(_after_paint_ms(page), timeout=30)
+        return Measurement(duration_ms, True, 200, 0)
+    except (PlaywrightError, TimeoutError) as error:
+        return Measurement(0.0, False, None, 0, f"{type(error).__name__}: {error}")
+
+
+async def _browser_preflight(
+    page: Page, near_target_id: str, far_target_id: str
+) -> dict[str, object]:
+    input_result = await _input_action(page)
+    await _prepare_browser_page(page, near_target_id)
+    search = page.locator("#_reader-search")
+    await search.fill("gade")
+    click_result = await _click_action(page, near_target_id, far_target_id)
+    return {
+        "input": asdict(input_result),
+        "click_while_search_pending": asdict(click_result),
+    }
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_real_http_search_preflight(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(size)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    application = create_app(server_search_settings)
+    cases = _query_cases(fixture, size)
+    with owned_http_server(application) as base_url:
+        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+            results = await _preflight_cases(client, None, cases, seeded.revision)
+    failures: list[str] = []
+    for item in results:
+        sample = cast("Sample", item["sample"])
+        if not bool(sample["succeeded"]):
+            failures.append(f"{item['class']}: {sample['error']}")
+    path = write_artifact(
+        f"preflight-{size}.json",
+        {"size": size, "results": results, "failures": failures},
+    )
+    if failures:
+        pytest.fail(f"{path}: " + "; ".join(failures))
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_real_http_search_matrix(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(size)
+    envelope_bytes = len(
+        compact_publication_bytes(fixture.document, expected_revision=1)
+    )
+    assert envelope_bytes <= MAX_PUBLICATION_BYTES
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    async with database_resources.session() as session:
+        postgres_version = await session.scalar(text("SELECT version()"))
+    class_results: list[dict[str, object]] = []
+    diagnostic_results: list[dict[str, object]] = []
+    failures: list[str] = []
+    cases = _query_cases(fixture, size)
+    application = create_app(server_search_settings)
+    with owned_http_server(application) as base_url:
+        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+            preflight = await _preflight_cases(client, None, cases, seeded.revision)
+            preflight_failures: list[str] = []
+            for item in preflight:
+                preflight_sample = cast("Sample", item["sample"])
+                if not bool(preflight_sample["succeeded"]):
+                    preflight_failures.append(
+                        f"{item['class']}: {preflight_sample['error']}"
+                    )
+            if preflight_failures:
+                path = write_artifact(
+                    f"preflight-{size}.json",
+                    {
+                        "size": size,
+                        "results": preflight,
+                        "failures": preflight_failures,
+                    },
+                )
+                pytest.fail(f"{path}: " + "; ".join(preflight_failures))
+            for case in cases:
+                result, case_failures = await _measure_http_case(
+                    client, None, case, seeded.revision
+                )
+                class_results.append(result)
+                failures.extend(case_failures)
+            concurrency = await _five_reader_sample(
+                client,
+                None,
+                seeded.revision,
+                (fixture.exact_id, fixture.substring_id),
+                warmup_count=_WARMUPS,
+                measured_count=_MEASURED,
+            )
+    primary_reader_summary = cast("dict[str, object]", concurrency["reader_summary"])
+    if primary_reader_summary.get("errors"):
+        failures.append(
+            f"five-reader primary: {primary_reader_summary['errors']} request errors"
+        )
+
+    diagnostic_application = create_app(server_search_settings)
+    with instrumented_http_server(diagnostic_application) as (base_url, registry):
+        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+            for case in cases:
+                diagnostic, diagnostic_failures = await _measure_diagnostic_case(
+                    client, registry, case, seeded.revision
+                )
+                diagnostic_results.append(diagnostic)
+                failures.extend(diagnostic_failures)
+            diagnostic_concurrency = await _five_reader_sample(
+                client,
+                registry,
+                seeded.revision,
+                (fixture.exact_id, fixture.substring_id),
+                warmup_count=0,
+                measured_count=20,
+            )
+    diagnostic_reader_summary = cast(
+        "dict[str, object]", diagnostic_concurrency["reader_summary"]
+    )
+    if diagnostic_reader_summary.get("errors"):
+        failures.append(
+            "five-reader diagnostic: "
+            f"{diagnostic_reader_summary['errors']} request errors"
+        )
+    artifact = {
+        "environment": {
+            **environment_record(),
+            "postgres": postgres_version,
+            "httpx": version("httpx"),
+            "uvicorn": version("uvicorn"),
+            "workers": 1,
+            "pool_size": server_search_settings.database_pool_size,
+            "max_overflow": server_search_settings.database_max_overflow,
+        },
+        "fixture": {
+            "size": size,
+            "seed": "deterministic ordinal fixture v1",
+            "group_count": len(fixture.document.groups),
+            "publication_envelope_bytes": envelope_bytes,
+            "shape": (
+                "uneven interleaved groups, one or two aliases/usages, one to three "
+                "Hangul syllables, exact/substring/fuzzy ties, sparse references"
+            ),
+        },
+        "method": {
+            "primary_representation": (
+                "real loopback HX HTML through one unpatched Uvicorn worker"
+            ),
+            "diagnostic_representation": (
+                "separate sequential server with request-local test instrumentation"
+            ),
+            "first_requests": 1,
+            "warmups_per_class": _WARMUPS,
+            "measured_per_class": _MEASURED,
+            "quantiles": "nearest-rank over successful measured samples",
+            "error_denominator": "all measured attempts",
+            "diagnostic_requests_per_class": 20,
+            "matching_cpu_timer": "thread_time_ns around each OSA call",
+            "candidate_stream_timer": (
+                "perf_counter_ns from stream open through consumption and close"
+            ),
+            "sql_timer": "SQLAlchemy cursor execute events on the measured app engine",
+            "template_timer": (
+                "perf_counter_ns around actual TemplateResponse rendering"
+            ),
+        },
+        "classes": class_results,
+        "diagnostics": diagnostic_results,
+        "five_reader_primary": concurrency,
+        "five_reader_diagnostic": diagnostic_concurrency,
+        "failures": failures,
+    }
+    path = write_artifact(f"http-{size}.json", artifact)
+    if failures:
+        pytest.fail(f"{path}: " + "; ".join(failures))
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_real_chrome_search_preflight(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(size)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    application = create_app(server_search_settings)
+    with owned_http_server(application) as base_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome")
+            context = await browser.new_context(
+                base_url=base_url,
+                viewport={"width": 1200, "height": 900},
+                reduced_motion="no-preference",
+            )
+            page = await context.new_page()
+            try:
+                await _prepare_browser_page(page, fixture.near_target_id)
+                results = await _browser_preflight(
+                    page, fixture.near_target_id, fixture.far_target_id
+                )
+            finally:
+                await context.close()
+                await browser.close()
+    failures = [
+        f"{name}: {result['error']}"
+        for name, value in results.items()
+        for result in [cast("Sample", value)]
+        if not bool(result["succeeded"])
+    ]
+    path = write_artifact(
+        f"browser-preflight-{size}.json",
+        {
+            "size": size,
+            "revision": seeded.revision,
+            "results": results,
+            "failures": failures,
+        },
+    )
+    if failures:
+        pytest.fail(f"{path}: " + "; ".join(failures))
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_real_chrome_search_matrix(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(size)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    application = create_app(server_search_settings)
+    failures: list[str] = []
+    with owned_http_server(application) as base_url:
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(channel="chrome")
+            context = await browser.new_context(
+                base_url=base_url,
+                viewport={"width": 1200, "height": 900},
+                reduced_motion="no-preference",
+            )
+            page = await context.new_page()
+            try:
+                await _prepare_browser_page(page, fixture.near_target_id)
+                preflight = await _browser_preflight(
+                    page, fixture.near_target_id, fixture.far_target_id
+                )
+                input_preflight = cast("Sample", preflight["input"])
+                click_preflight = cast(
+                    "Sample", preflight["click_while_search_pending"]
+                )
+                if not (
+                    bool(input_preflight["succeeded"])
+                    and bool(click_preflight["succeeded"])
+                ):
+                    path = write_artifact(
+                        f"browser-preflight-{size}.json",
+                        {"size": size, "revision": seeded.revision, **preflight},
+                    )
+                    pytest.fail(f"browser preflight failed; see {path}")
+
+                await _prepare_browser_page(page, fixture.near_target_id)
+                input_warmups = [
+                    asdict(await _input_action(page)) for _ in range(_WARMUPS)
+                ]
+                input_samples = [
+                    asdict(await _input_action(page)) for _ in range(_MEASURED)
+                ]
+
+                click_warmups: list[dict[str, object]] = []
+                for _ in range(_WARMUPS):
+                    await _prepare_browser_page(page, fixture.near_target_id)
+                    click_warmups.append(
+                        asdict(
+                            await _click_action(
+                                page, fixture.near_target_id, fixture.far_target_id
+                            )
+                        )
+                    )
+                click_samples: list[dict[str, object]] = []
+                for _ in range(_MEASURED):
+                    await _prepare_browser_page(page, fixture.near_target_id)
+                    click_samples.append(
+                        asdict(
+                            await _click_action(
+                                page, fixture.near_target_id, fixture.far_target_id
+                            )
+                        )
+                    )
+                chrome_version = browser.version
+            finally:
+                await context.close()
+                await browser.close()
+
+    input_summary = _metric_distribution(input_samples, "duration_ms")
+    click_summary = _metric_distribution(click_samples, "duration_ms")
+    for name, summary, p95, p99 in (
+        ("input-to-painted-result", input_summary, 300.0, 500.0),
+        ("related-click-to-painted-target", click_summary, 200.0, 350.0),
+    ):
+        if summary.get("errors"):
+            failures.append(f"{name}: {summary['errors']} measured errors")
+        if _summary_number(summary, "p95_ms") > p95:
+            failures.append(f"{name}: p95 exceeded {p95} ms")
+        if _summary_number(summary, "p99_ms") > p99:
+            failures.append(f"{name}: p99 exceeded {p99} ms")
+    artifact = {
+        "environment": {
+            **environment_record(),
+            "chrome": chrome_version,
+            "playwright": version("playwright"),
+            "viewport": {"width": 1200, "height": 900},
+            "reduced_motion": "no-preference",
+        },
+        "fixture": {"size": size, "revision": seeded.revision},
+        "method": {
+            "input_start": "capturing input event",
+            "click_start": "capturing related-link click event",
+            "end": "expected swap and focus followed by two animation frames",
+            "input_includes_default_debounce": True,
+            "warmups_per_class": _WARMUPS,
+            "measured_per_class": _MEASURED,
+            "quantiles": "nearest-rank over successful measured samples",
+            "error_denominator": "all measured attempts",
+        },
+        "preflight": preflight,
+        "input": {
+            "warmups": input_warmups,
+            "measured": input_samples,
+            "summary": input_summary,
+            "budgets_ms": {"p95": 300, "p99": 500},
+        },
+        "related_click": {
+            "warmups": click_warmups,
+            "measured": click_samples,
+            "summary": click_summary,
+            "budgets_ms": {"p95": 200, "p99": 350},
+        },
+        "failures": failures,
+    }
+    path = write_artifact(f"browser-{size}.json", artifact)
+    if failures:
+        pytest.fail(f"{path}: " + "; ".join(failures))
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_scale_publication_restore_and_current_revision(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+    owner_headers: dict[str, str],
+) -> None:
+    fixture = build_scale_fixture(size)
+    original_corpus = fixture.document.model_dump(mode="json", exclude_unset=True)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    application = create_app(server_search_settings)
+    statuses: dict[str, object] = {}
+    armed = Event()
+    head_read = Event()
+    release = Event()
+    real_get_search_head = search_service_module.get_search_head
+
+    async def hold_one_reader(session: AsyncSession) -> SearchHead | None:
+        head = await real_get_search_head(session)
+        if not armed.is_set():
+            return head
+        armed.clear()
+        head_read.set()
+        if not await asyncio.to_thread(release.wait, 10):
+            raise TimeoutError("held reader was not released within 10 seconds")
+        return head
+
+    def changed_document(label: str) -> ScaleFixture:
+        changed = fixture.document.model_copy(deep=True)
+        target = next(
+            entry for entry in changed.entries if entry.id == fixture.near_target_id
+        )
+        reference = next(
+            entry for entry in changed.entries if entry.id == fixture.far_target_id
+        )
+        group = next(item for item in changed.groups if item.id == target.group)
+        target.hangul = f"{label} target"
+        target.roman = f"{label} roman"
+        target.heardAs = [f"{label} alias"]
+        target.gloss = f"{label} gloss"
+        target.usages[0].label = f"{label} usage"
+        target.usages[0].example = f"{label} example"
+        target.usages[0].translation = f"{label} translation"
+        reference.hangul = f"{label} reference"
+        reference.roman = f"{label} reference roman"
+        group.name = f"{label} group"
+        group.description = f"{label} group description"
+        return ScaleFixture(
+            document=changed,
+            exact_id=fixture.exact_id,
+            substring_id=fixture.substring_id,
+            near_target_id=fixture.near_target_id,
+            far_target_id=fixture.far_target_id,
+            late_fuzzy_id=fixture.late_fuzzy_id,
+        )
+
+    writer_fixtures = {
+        "one": changed_document("one"),
+        "two": changed_document("two"),
+    }
+    for writer_fixture in writer_fixtures.values():
+        assert (
+            len(
+                compact_publication_bytes(
+                    writer_fixture.document, expected_revision=seeded.revision
+                )
+            )
+            <= MAX_PUBLICATION_BYTES
+        )
+
+    @contextmanager
+    def release_held_reader() -> Generator[None]:
+        try:
+            yield
+        finally:
+            release.set()
+
+    with (
+        mock_patch.object(search_service_module, "get_search_head", hold_one_reader),
+        owned_http_server(application) as base_url,
+        release_held_reader(),
+    ):
+        async with httpx.AsyncClient(base_url=base_url, timeout=120) as client:
+            original_public = (await client.get("/api/corpus")).json()
+            assert original_public == {
+                "revision": seeded.revision,
+                "corpus": original_corpus,
+            }
+            original_owner_response = await client.get(
+                f"/api/publishing/revisions/{seeded.revision}",
+                headers=owner_headers,
+            )
+            assert original_owner_response.status_code == 200
+            original_owner_document = original_owner_response.json()
+            validation_body = {
+                "expected_revision": seeded.revision,
+                "corpus": original_corpus,
+                "message": "scale validation",
+            }
+            validation = await client.post(
+                "/api/publishing/validate", headers=owner_headers, json=validation_body
+            )
+            assert validation.status_code == 200
+            assert validation.json()["unchanged"] is True
+            assert (await client.get("/api/corpus")).json() == original_public
+            validation_history = await client.get(
+                "/api/publishing/revisions", headers=owner_headers
+            )
+            assert [
+                item["revision"] for item in validation_history.json()["revisions"]
+            ] == [seeded.revision]
+
+            old_page_response = await client.get(
+                "/",
+                params={"revision": seeded.revision},
+                headers={"HX-Request": "true"},
+            )
+            assert old_page_response.status_code == 200
+            old_page_html = old_page_response.text
+
+            ready = asyncio.Barrier(2)
+
+            async def compete(
+                label: str, writer_fixture: ScaleFixture
+            ) -> tuple[str, ScaleFixture, httpx.Response]:
+                await ready.wait()
+                response = await client.post(
+                    "/api/publishing/publish",
+                    headers=owner_headers,
+                    json={
+                        "expected_revision": seeded.revision,
+                        "corpus": writer_fixture.document.model_dump(
+                            mode="json", exclude_unset=True
+                        ),
+                        "message": label,
+                    },
+                )
+                return label, writer_fixture, response
+
+            head_read.clear()
+            release.clear()
+            armed.set()
+            held_page_task = asyncio.create_task(
+                client.get(
+                    "/",
+                    params={"revision": seeded.revision},
+                    headers={"HX-Request": "true"},
+                )
+            )
+            assert await asyncio.to_thread(head_read.wait, 10)
+            try:
+                competing = await asyncio.gather(
+                    *(
+                        compete(label, writer_fixture)
+                        for label, writer_fixture in writer_fixtures.items()
+                    )
+                )
+            finally:
+                release.set()
+            held_page_response = await held_page_task
+            assert held_page_response.status_code == 200
+            assert held_page_response.text == old_page_html
+            assert sorted(item[2].status_code for item in competing) == [201, 409]
+            winner_label, winner_fixture, winner = next(
+                item for item in competing if item[2].status_code == 201
+            )
+            published_revision = int(winner.json()["revision"])
+            statuses["competing_publish"] = [item[2].status_code for item in competing]
+
+            stale_page = await client.get(
+                "/",
+                params={"revision": seeded.revision},
+                headers={"HX-Request": "true"},
+            )
+            stale_target = await client.get(
+                f"/entries/{fixture.near_target_id}",
+                params={"revision": seeded.revision},
+                headers={"HX-Request": "true"},
+            )
+            assert (stale_page.status_code, stale_target.status_code) == (409, 409)
+            fresh_target = await client.get(
+                f"/entries/{fixture.near_target_id}",
+                params={"revision": published_revision},
+                headers={"HX-Request": "true"},
+            )
+            assert fresh_target.status_code == 200
+            assert fixture.near_target_id in _ARTICLE_PATTERN.findall(fresh_target.text)
+            for expected in (
+                f"{winner_label} target",
+                f"{winner_label} roman",
+                f"{winner_label} alias",
+                f"{winner_label} gloss",
+                f"{winner_label} usage",
+                f"{winner_label} example",
+                f"{winner_label} translation",
+                f"{winner_label} reference",
+                f"{winner_label} reference roman",
+                f"{winner_label} group",
+                f"{winner_label} group description",
+            ):
+                assert expected in fresh_target.text
+
+            published_target_html = fresh_target.text
+            head_read.clear()
+            release.clear()
+            armed.set()
+            held_target_task = asyncio.create_task(
+                client.get(
+                    f"/entries/{fixture.near_target_id}",
+                    params={"revision": published_revision},
+                    headers={"HX-Request": "true"},
+                )
+            )
+            assert await asyncio.to_thread(head_read.wait, 10)
+
+            try:
+                restored = await client.post(
+                    "/api/publishing/restore",
+                    headers=owner_headers,
+                    json={
+                        "expected_revision": published_revision,
+                        "revision": seeded.revision,
+                        "message": "restore scale fixture",
+                    },
+                )
+            finally:
+                release.set()
+            held_target_response = await held_target_task
+            assert held_target_response.status_code == 200
+            assert held_target_response.text == published_target_html
+            assert restored.status_code == 201
+            restored_revision = int(restored.json()["revision"])
+            assert restored_revision > published_revision
+            stale_after_restore = await client.get(
+                "/",
+                params={"revision": published_revision},
+                headers={"HX-Request": "true"},
+            )
+            stale_target_after_restore = await client.get(
+                f"/entries/{fixture.near_target_id}",
+                params={"revision": published_revision},
+                headers={"HX-Request": "true"},
+            )
+            assert (
+                stale_after_restore.status_code,
+                stale_target_after_restore.status_code,
+            ) == (409, 409)
+            fresh_page = await client.get(
+                "/",
+                params={"revision": restored_revision},
+                headers={"HX-Request": "true"},
+            )
+            assert fresh_page.status_code == 200
+            revision_match = _REVISION_PATTERN.search(fresh_page.text)
+            assert revision_match is not None
+            assert revision_match.group(1) == str(restored_revision)
+            fresh_restored_target = await client.get(
+                f"/entries/{fixture.near_target_id}",
+                params={"revision": restored_revision},
+                headers={"HX-Request": "true"},
+            )
+            assert fresh_restored_target.status_code == 200
+            original_target = next(
+                entry
+                for entry in fixture.document.entries
+                if entry.id == fixture.near_target_id
+            )
+            original_reference = next(
+                entry
+                for entry in fixture.document.entries
+                if entry.id == fixture.far_target_id
+            )
+            original_group = next(
+                group
+                for group in fixture.document.groups
+                if group.id == original_target.group
+            )
+            for expected in (
+                original_target.hangul,
+                original_target.roman,
+                original_target.heardAs[0],
+                original_target.gloss,
+                original_target.usages[0].label,
+                original_target.usages[0].example,
+                original_target.usages[0].translation,
+                original_reference.hangul,
+                original_reference.roman,
+                original_group.name,
+                original_group.description,
+            ):
+                assert expected in fresh_restored_target.text
+            assert (await client.get("/api/corpus")).json() == {
+                "revision": restored_revision,
+                "corpus": original_corpus,
+            }
+            history = await client.get(
+                "/api/publishing/revisions", headers=owner_headers
+            )
+            assert history.status_code == 200
+            history_ids = [item["revision"] for item in history.json()["revisions"]]
+            assert history_ids == [
+                restored_revision,
+                published_revision,
+                seeded.revision,
+            ]
+            seed_after = await client.get(
+                f"/api/publishing/revisions/{seeded.revision}",
+                headers=owner_headers,
+            )
+            winner_after = await client.get(
+                f"/api/publishing/revisions/{published_revision}",
+                headers=owner_headers,
+            )
+            restored_after = await client.get(
+                f"/api/publishing/revisions/{restored_revision}",
+                headers=owner_headers,
+            )
+            assert seed_after.json() == original_owner_document
+            assert winner_after.json()["corpus"] == winner_fixture.document.model_dump(
+                mode="json", exclude_unset=True
+            )
+            assert winner_after.json()["restored_from_id"] is None
+            assert restored_after.json()["corpus"] == original_corpus
+            assert restored_after.json()["restored_from_id"] == seeded.revision
+            statuses.update(
+                {
+                    "validation": validation.status_code,
+                    "stale_after_publish": [
+                        stale_page.status_code,
+                        stale_target.status_code,
+                    ],
+                    "restore": restored.status_code,
+                    "stale_after_restore": [
+                        stale_after_restore.status_code,
+                        stale_target_after_restore.status_code,
+                    ],
+                    "history_length": len(history_ids),
+                    "held_page_matches_old_html": True,
+                    "held_target_matches_published_html": True,
+                    "immutable_revision_documents_match": True,
+                    "hold_point": (
+                        "get_search_head completed; the wrapper waited before "
+                        "returning the captured head, so groups, rows, labels, and "
+                        "templates ran after release"
+                    ),
+                }
+            )
+    async with database_resources.session() as session:
+        revision_count = await session.scalar(
+            text("SELECT count(*) FROM content_revision")
+        )
+    assert revision_count == 3
+    write_artifact(
+        f"publication-{size}.json",
+        {"size": size, "statuses": statuses, "append_only_revision_count": 3},
+    )
+
+
+async def test_maximum_fields_fanout_allocations_and_query_plans(
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    corpus = build_stress_fixture()
+    seeded = await seed_initial_corpus(database_resources.session_factory, corpus)
+    statements: list[tuple[str, tuple[object, ...]]] = []
+
+    def capture_statement(
+        connection: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        del connection, cursor, context, executemany
+        if statement.lstrip().upper().startswith("SELECT") and isinstance(
+            parameters, tuple
+        ):
+            statements.append((statement, cast("tuple[object, ...]", parameters)))
+
+    tracemalloc.start()
+    event.listen(
+        database_resources.engine.sync_engine,
+        "before_cursor_execute",
+        capture_statement,
+    )
+    try:
+        async with database_resources.session() as session:
+            page = await read_search_page(
+                session, SearchRequest(q="needle", revision=seeded.revision)
+            )
+            target = await read_search_target(
+                session,
+                TargetRequest(entry_id=scale_entry_id(0), revision=seeded.revision),
+            )
+    finally:
+        event.remove(
+            database_resources.engine.sync_engine,
+            "before_cursor_execute",
+            capture_statement,
+        )
+        current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+    assert len(page.matches) == 30
+    assert page.has_more is True
+    assert all(len(match.entry.heardAs) == 100 for match in page.matches)
+    assert all(len(match.entry.usages) == 100 for match in page.matches)
+    assert all(
+        len(match.related) == len(match.confusable) == 100 for match in page.matches
+    )
+    assert len(target.detail.entry.hangul) == 10_000
+    assert len(target.detail.entry.heardAs) == 100
+    assert len(target.detail.entry.usages) == 100
+
+    plans: list[dict[str, object]] = []
+    async with database_resources.session() as session:
+        connection = await session.connection()
+        for statement, parameters in statements:
+            result = await connection.exec_driver_sql(
+                f"EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) {statement}", parameters
+            )
+            plans.append(
+                {
+                    "statement": " ".join(statement.split()),
+                    "plan": [str(row[0]) for row in result],
+                }
+            )
+
+    application = create_app(server_search_settings)
+    with owned_http_server(application) as base_url:
+        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+            response = await client.get(
+                "/",
+                params={"q": "needle", "revision": seeded.revision},
+                headers={"HX-Request": "true"},
+            )
+            target_response = await client.get(
+                f"/entries/{scale_entry_id(0)}",
+                params={"revision": seeded.revision},
+                headers={"HX-Request": "true"},
+            )
+    assert response.status_code == target_response.status_code == 200
+    assert len(_ARTICLE_PATTERN.findall(response.text)) == 30
+    assert response.text.count('class="usage"') == 3_000
+    assert response.text.count('class="entry-link"') == 6_000
+    assert len(_ARTICLE_PATTERN.findall(target_response.text)) == 1
+    assert target_response.text.count('class="usage"') == 100
+    assert target_response.text.count('class="entry-link"') == 200
+    write_artifact(
+        "allocation-and-plans.json",
+        {
+            "fixture": {
+                "entries": len(corpus.entries),
+                "maximum_text_characters": 10_000,
+                "aliases_per_entry": 100,
+                "usages_per_entry": 100,
+                "related_per_entry": 100,
+                "confusable_per_entry": 100,
+            },
+            "allocation_probe": {
+                "method": "tracemalloc around untimed service page and target reads",
+                "current_bytes": current_bytes,
+                "peak_bytes": peak_bytes,
+            },
+            "response_shape": {
+                "page_bytes": len(response.content),
+                "page_articles": 30,
+                "page_usages": 3_000,
+                "page_reference_links": 6_000,
+                "target_bytes": len(target_response.content),
+                "target_articles": 1,
+                "target_usages": 100,
+                "target_reference_links": 200,
+            },
+            "plans": plans,
+        },
+    )
+
+
+def test_owned_http_server_closes_after_injected_failure(
+    server_search_settings: Settings,
+) -> None:
+    application = create_app(server_search_settings)
+    with (
+        pytest.raises(RuntimeError, match="injected measurement failure"),
+        owned_http_server(application),
+    ):
+        raise RuntimeError("injected measurement failure")
