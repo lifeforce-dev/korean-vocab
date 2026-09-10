@@ -1083,6 +1083,63 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
             await opened_page.close()
 
 
+@pytest.mark.parametrize("width", [1200, 380])
+async def test_server_keyboard_pagination_focus_and_history(
+    server_browser_url: str, seeded_revision: int, width: int
+) -> None:
+    async with _browser_page(server_browser_url, width=width) as page:
+        await page.goto("/?q=geu&group=connectors&page=1&limit=1")
+        for link_name, page_number, entry_id in (
+            ("Next page", 2, "geuraeseo"),
+            ("Previous page", 1, "geureonikka"),
+            ("Next page", 2, "geuraeseo"),
+            ("Next page", 3, "geureom"),
+            ("First page", 1, "geureonikka"),
+        ):
+            link = page.get_by_role("link", name=link_name, exact=True)
+            await link.focus()
+            await link.press("Enter")
+            await _assert_reader_page(
+                page,
+                entry_ids=[entry_id],
+                query="geu",
+                group="connectors",
+                page_number=page_number,
+                limit=1,
+                revision=seeded_revision,
+                has_more=True,
+            )
+            page_status = page.locator("#_reader-page-status")
+            await expect(page_status).to_be_focused()
+            await expect(page_status).to_have_text(f"Page {page_number}")
+            await expect(page_status).to_be_in_viewport()
+            assert await page_status.evaluate(
+                "element => element.getBoundingClientRect().top >= "
+                "document.querySelector('.bar').getBoundingClientRect().bottom"
+            )
+            await expect(page.locator(".is-highlighted")).to_have_count(0)
+        for direction, page_number, entry_id in (
+            ("back", 3, "geureom"),
+            ("back", 2, "geuraeseo"),
+            ("forward", 3, "geureom"),
+        ):
+            if direction == "back":
+                await page.go_back()
+            else:
+                await page.go_forward()
+            await _assert_reader_page(
+                page,
+                entry_ids=[entry_id],
+                query="geu",
+                group="connectors",
+                page_number=page_number,
+                limit=1,
+                revision=seeded_revision,
+                has_more=True,
+            )
+        assert await page.evaluate("window.__cspViolations") == []
+
+
 _LATE_CANCELLED_RESPONSES = """
 window.readerLoads = [];
 const open = XMLHttpRequest.prototype.open;
@@ -1121,6 +1178,78 @@ async def _hold_reader_responses(
 
     await page.route(f"{base_url}/**", hold_response)
     return arrived
+
+
+async def test_server_held_page_preserves_input_focus_and_selection(
+    server_browser_url: str, seeded_revision: int
+) -> None:
+    async with _browser_page(server_browser_url) as page:
+        await page.goto("/?q=geu&group=connectors&page=1&limit=1")
+        arrived = await _hold_reader_responses(page, server_browser_url)
+        next_page = page.get_by_role("link", name="Next page")
+        await next_page.focus()
+        await next_page.press("Enter")
+        response = await asyncio.wait_for(arrived.get(), timeout=5)
+        search = page.locator("#_reader-search")
+        try:
+            await search.focus()
+            await search.evaluate(
+                "element => { window.savedSearch = element; "
+                "element.setSelectionRange(1, 3); }"
+            )
+        finally:
+            response.set()
+        await _assert_reader_page(
+            page,
+            entry_ids=["geuraeseo"],
+            query="geu",
+            group="connectors",
+            page_number=2,
+            limit=1,
+            revision=seeded_revision,
+            has_more=True,
+        )
+        await expect(search).to_be_focused()
+        assert await search.evaluate(
+            "element => element === window.savedSearch && "
+            "element.selectionStart === 1 && element.selectionEnd === 3"
+        )
+        await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
+            "aria-busy", "false"
+        )
+        assert arrived.empty()
+
+
+async def test_server_stale_revision_page_retains_focused_link(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    seeded_revision: int,
+) -> None:
+    async with _browser_page(server_browser_url) as page:
+        await page.goto("/?q=geu&group=connectors&page=1&limit=1")
+        changed = seed_document.model_copy(deep=True)
+        changed.entries[0].gloss = "Updated connector"
+        await _publish_fixture(database_resources, changed, "Stale keyboard page")
+        next_page = page.get_by_role("link", name="Next page")
+        await next_page.focus()
+        await next_page.press("Enter")
+        await expect(page.get_by_role("alert")).to_be_visible()
+        await _assert_reader_page(
+            page,
+            entry_ids=["geureonikka"],
+            query="geu",
+            group="connectors",
+            page_number=1,
+            limit=1,
+            revision=seeded_revision,
+            has_more=True,
+        )
+        await expect(next_page).to_be_focused()
+        await expect(page.locator("#_reader-page-status")).not_to_be_focused()
+        await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
+            "aria-busy", "false"
+        )
 
 
 @pytest.mark.parametrize(

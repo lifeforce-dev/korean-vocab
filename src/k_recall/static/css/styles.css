@@ -62,7 +62,8 @@ a {
 
 input:focus-visible,
 button:focus-visible,
-a:focus-visible {
+a:focus-visible,
+.page-status:focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 2px;
 }
@@ -386,6 +387,7 @@ a:focus-visible {
   margin: 1rem 0 0;
   color: var(--color-ink-soft);
   font-size: var(--size-small);
+  scroll-margin-top: calc(var(--bar-height) + 0.5rem);
 }
 
 .pagination,

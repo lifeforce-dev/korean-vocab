@@ -28,7 +28,7 @@ Rendered by GET / as the bounded result partial or inside the full page.
   data-has-more="{{ 'true' if has_more else 'false' }}"
 >
   <template data-reader-groups>{{ group_links(groups, group_urls, selected_group) }}</template>
-  <p class="page-status">Page {{ page }}</p>
+  <p id="_reader-page-status" class="page-status" tabindex="-1">Page {{ page }}</p>
   {% for group, matches, group_dom_id in group_runs %}
     <section class="group" id="{{ group_dom_id }}" data-group="{{ group.id }}">
       <div class="group-head">

@@ -195,7 +195,10 @@ document.addEventListener("htmx:confirm", (event) => {
   const preset = event.detail.triggeringEvent?.detail?.readerIntent;
   const intent = preset ?? beginIntent(source === search()?.form ? "replace" : "push");
   if (intent.generation !== generation) event.preventDefault();
-  else sourceIntents.set(source, intent);
+  else {
+    intent.paginationLink = source.matches(".pagination a") ? source : null;
+    sourceIntents.set(source, intent);
+  }
 });
 
 document.addEventListener("htmx:configRequest", (event) => {
@@ -228,7 +231,8 @@ document.addEventListener("htmx:beforeRequest", (event) => {
 for (const eventName of ["htmx:beforeOnLoad", "htmx:beforeSwap"]) {
   document.addEventListener(eventName, (event) => {
     if (!requestIntents.has(event.detail.xhr)) return;
-    if (!currentIntent(event)) {
+    const intent = currentIntent(event);
+    if (!intent) {
       event.preventDefault();
       return;
     }
@@ -236,12 +240,14 @@ for (const eventName of ["htmx:beforeOnLoad", "htmx:beforeSwap"]) {
       const response = new DOMParser().parseFromString(event.detail.serverResponse, "text/html");
       if (!response.getElementById("_reader-error")) {
         event.preventDefault();
-        showFailure(currentIntent(event));
+        showFailure(intent);
         return;
       }
       event.detail.shouldSwap = true;
       event.detail.target = notifications();
       event.detail.swapOverride = "innerHTML swap:0 settle:0";
+    } else if (eventName === "htmx:beforeSwap" && event.detail.shouldSwap) {
+      intent.shouldFocusPage = intent.paginationLink === document.activeElement;
     }
   });
 }
@@ -258,6 +264,11 @@ document.addEventListener("htmx:afterSwap", (event) => {
   updateControls(root);
   recordAddress(intent, root);
   if (root.dataset.targetId) focusEntry(root.dataset.targetId, intent.generation);
+  else if (intent.shouldFocusPage) {
+    const pageStatus = root.querySelector("#_reader-page-status");
+    pageStatus.focus({ preventScroll: true });
+    pageStatus.scrollIntoView({ behavior: "auto", block: "nearest" });
+  }
 });
 
 document.addEventListener("htmx:afterRequest", (event) => {
