@@ -1,9 +1,11 @@
 # Migrate existing revisions to server search
 
 Apply migration `0002` and backfill historical revisions before enabling the
-server reader. Keep the legacy reader active throughout this procedure. Corpus
-JSON, revision IDs, metadata, ordering, and the published head remain unchanged
-by migration and backfill.
+server-only reader. Use a compatible expansion build with the existing reader
+throughout this procedure. Stop every legacy writer before the final cutover,
+then start the current reader only after verification passes. Corpus JSON,
+revision IDs, metadata, ordering, and the published head remain unchanged by
+migration and backfill.
 
 Three versions matter independently: Alembic schema `0002`, corpus schema `1`,
 and materialization format `1`. A healthy database schema alone does not prove
@@ -19,16 +21,17 @@ database's contents. Run them without another test process using that database.
 
 ```sh
 source .venv/bin/activate
-python -m pytest tests/test_backfill.py::test_populated_0001_migration_backfill_and_compatible_rollback tests/test_backfill.py::test_failed_0002_migration_preserves_0001_history_and_retries -q
+python -m pytest tests/test_backfill.py::test_populated_0001_migration_backfill_and_json_compatibility tests/test_backfill.py::test_failed_0002_migration_preserves_0001_history_and_retries -q
 ```
 Validated: 2026-09-10, IR-jrsanders-ML, zsh 5.9
 
 The tests populate schema `0001` with several revisions, reordered groups and
 entries, duplicate references, and optional fields. They apply `0002`, execute
 the real backfill command, verify preserved source values from new transactions,
-and exercise the retained legacy reader with materializing publication. A
-conflicting test table forces an upgrade failure; the test checks transactional
-DDL rollback and a successful retry. Teardown leaves empty schema `0002`.
+verify public JSON compatibility, and publish through the materializing writer.
+A conflicting test table forces an upgrade failure; the test checks transactional
+DDL rollback and a successful retry. Teardown leaves empty schema `0002`. The
+successful rehearsal exercises corpus schema `1` and materialization format `1`.
 These checks do not deploy or roll back an application release.
 
 ## Expand and backfill
@@ -112,9 +115,9 @@ valid source JSON matching schema metadata, and matching source, completion,
 and actual counts for all five derived tables. An empty head is not ready for
 cutover. Verification does not authorize public access to historical revisions.
 
-Enable the server reader only in the later reader cutover release. That release
-must return a readiness failure for a missing or incompatible head. This
-backfill release retains the legacy reader.
+Deploy the current server-only reader after this verification. It has no browser
+ranker or legacy-reader switch. A missing or incompatible materialized head
+returns a readiness failure instead of empty results or a whole-corpus scan.
 
 ## Failed runs and rollback
 
@@ -130,10 +133,11 @@ and a separate repair plan. Preserve the revision and its rows; this command
 never deletes partial data or certifies conflicting rows. Do not enable the
 server reader while any required verification fails.
 
-Before cutover, rollback keeps the legacy reader and a materializing writer on
-schema `0002`. After cutover, restore the accepted expansion build named above
-through the existing deployment procedure, then repeat completion verification
-using this release's command. Keep all persistent data and credentials. Never
-downgrade the real database or restore a writer that omits derived rows. The
-disposable tests exercise the retained reader/writer behavior; the deployment
-rollback itself remains unvalidated until executed in that environment.
+Before cutover, rollback keeps the existing reader and a materializing writer
+on schema `0002`. After cutover, restore the compatible materializing expansion
+build named above through the existing deployment procedure, then repeat
+completion verification using that release's command. Keep all persistent data
+and credentials. Never downgrade the real database or restore a writer that
+omits derived rows. The disposable tests verify JSON compatibility and
+materializing publication. The deployment rollback itself remains unvalidated
+until executed in that environment.

@@ -678,7 +678,7 @@ async def _assert_order_and_optional_values(
                 assert references == (targets or [])
 
 
-async def test_populated_0001_migration_backfill_and_compatible_rollback(
+async def test_populated_0001_migration_backfill_and_json_compatibility(
     database_resources: DatabaseResources,
     test_settings: Settings,
     database_urls: tuple[str, str],
@@ -739,7 +739,7 @@ async def test_populated_0001_migration_backfill_and_compatible_rollback(
             )
         assert await _source_rows(database_resources) == source
 
-        # The expansion reader and writer remain usable without removing derived tables.
+        # Public JSON reads remain compatible while the writer materializes revisions.
         async with database_resources.session() as reader:
             published = await read_published_corpus(reader)
         assert published.revision == revisions[-1] and published.corpus == changed

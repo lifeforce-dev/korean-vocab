@@ -20,13 +20,28 @@ alembic upgrade head
 k-recall seed
 uvicorn k_recall.main:app --workers 1 --no-proxy-headers --no-access-log
 ```
+Validated: unvalidated (fresh local setup requires an empty project-owned cluster)
 
-Open `http://127.0.0.1:8000/` to browse the phrasebook. The page searches the
-current published revision locally while you type. Use **Refresh words** to read
-a newer published revision without reloading the page. Open `/healthz` to check
-database and migration readiness, or `/api/corpus` to read the stored document.
-Corpus and reader responses use `Cache-Control: no-store`. An empty migrated
-database returns 503 until `k-recall seed` runs.
+Keep Uvicorn in the foreground and stop it with Ctrl+C. Open
+`http://127.0.0.1:8000/` after it starts. An existing database at migration
+`0001` must complete the [server-search migration](docs/server-search-migration.md)
+before this server-only reader starts. Open `/healthz` to check database and
+migration readiness, or `/api/corpus` to read the stored document. Corpus and
+reader responses use `Cache-Control: no-store`. An empty migrated database
+returns 503 until `k-recall seed` runs.
+
+The reader requests each search from the current published revision. Its URLs
+preserve `q`, `group`, and `page`; pages contain at most 30 phrases by default.
+Group and result counts are omitted. Related phrase links use
+`/entries/{entry_id}` so they work without JavaScript. A raw `#entry-id` hash
+can select a phrase already on the loaded page. JavaScript requests an off-page
+target, but a raw off-page hash cannot work without JavaScript because the
+browser does not send fragments to the server.
+
+If the network fails, the loaded page remains readable. New searches and
+off-page raw-hash navigation remain unavailable until the connection returns.
+Browser Find and print operate on the phrases in the loaded page only. Use
+**Refresh words** to request the current revision without reloading the page.
 
 The generated `.env` and `.local` files are ignored and use owner-only file
 permissions. `k-recall-local init` leaves the cluster running and is safe to
@@ -166,10 +181,10 @@ ruff format --check .
 pyright
 pytest --tb=short
 alembic check
-npm test
 npm run lint:css
 pre-commit run --all-files
 ```
+Validated: unvalidated (requires configured local test databases and Chrome)
 
 The browser tests use the installed Google Chrome release through Playwright.
 They start the real application against the guarded `k_recall_test` database.
