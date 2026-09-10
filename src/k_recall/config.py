@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     database_url: str | None = Field(default=None, repr=False)
     test_database_url: str | None = Field(default=None, repr=False)
     publish_token_sha256: SecretStr | None = None
+    reader_server_search: bool = False
     database_pool_size: int = Field(default=5, ge=1, le=20)
     database_max_overflow: int = Field(default=5, ge=0, le=20)
     database_pool_recycle_seconds: int = Field(default=300, ge=30, le=3600)

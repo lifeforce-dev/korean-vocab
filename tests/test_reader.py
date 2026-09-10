@@ -2,16 +2,24 @@
 
 import json
 import re
+from html import unescape
 
-from httpx import AsyncClient
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, event, update
+from sqlalchemy.engine import Connection
+from starlette.requests import Request
 
+from k_recall.config import Settings
 from k_recall.database import DatabaseResources
+from k_recall.main import create_app
 from k_recall.materialization import materialize_revision
-from k_recall.models import PublishedState
-from k_recall.presentation import emphasis_segments
+from k_recall.models import PublishedState, RevisionMaterialization
+from k_recall.presentation import emphasis_segments, group_entries
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
+from k_recall.templating import templates
 
 
 async def _publish_fixture(
@@ -129,6 +137,47 @@ def test_emphasis_preserves_unmatched_asterisks() -> None:
     assert emphasis_segments("*") == [("*", False)]
 
 
+def test_templates_accept_the_prior_reader_context(
+    seed_document: CorpusDocument,
+) -> None:
+    application = create_app()
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "server": ("test", 80),
+            "client": ("test", 123),
+            "app": application,
+            "router": application.router,
+        }
+    )
+    context = {
+        "request": request,
+        "revision": 1,
+        "corpus_snapshot": seed_document.model_dump(mode="json", exclude_unset=True),
+        "groups_with_entries": group_entries(
+            seed_document.groups, seed_document.entries
+        ),
+        "entries_by_id": {entry.id: entry for entry in seed_document.entries},
+        "emphasis_segments": emphasis_segments,
+    }
+
+    full = templates.get_template("pages/phrasebook.html").render(context)
+    partial = templates.get_template("partials/phrasebook.html").render(context)
+
+    assert "/static/js/app.js" in full
+    assert full.count('id="_reader-phrasebook"') == 1
+    assert partial.count('id="_reader-phrasebook"') == 1
+    assert "_reader-phrasebook-snapshot" in full
+    assert "_reader-phrasebook-snapshot" in partial
+
+
 async def test_unknown_groups_render_with_the_css_fallback(
     api_client: AsyncClient,
     database_resources: DatabaseResources,
@@ -172,6 +221,21 @@ async def test_reader_errors_keep_refresh_cache_headers(
         assert response.json() == {"detail": "published corpus is not initialized"}
 
 
+async def test_legacy_reader_ignores_bounded_route_query_values(
+    api_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+
+    response = await api_client.get(
+        "/?page=invalid&limit=0&revision=invalid&q=%00&group=%00"
+    )
+
+    assert response.status_code == 200
+    assert _snapshot_from_html(response.text) == seed_document
+
+
 async def test_vendored_htmx_and_license_are_served(
     api_client: AsyncClient,
 ) -> None:
@@ -182,3 +246,471 @@ async def test_vendored_htmx_and_license_are_served(
     assert "htmx" in script.text
     assert license_response.status_code == 200
     assert "Zero-Clause BSD" in license_response.text
+
+
+def _rendered_entry_ids(html: str) -> list[str]:
+    return re.findall(r'<article class="entry" id="([^"]+)"', html)
+
+
+def _expanded_document(seed_document: CorpusDocument, size: int) -> CorpusDocument:
+    expanded = seed_document.model_copy(deep=True)
+    source = expanded.entries[-1]
+    for index in range(len(expanded.entries), size):
+        expanded.entries.append(
+            source.model_copy(deep=True, update={"id": f"page-entry-{index}"})
+        )
+    return expanded
+
+
+async def test_bounded_full_and_fragment_pages_share_ids_order_and_revision(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    document = _expanded_document(seed_document, 65)
+    revision = await _publish_fixture(database_resources, document, "Paging fixture")
+
+    for page, expected_size in ((1, 30), (2, 30), (3, 5), (4, 0)):
+        path = f"/?page={page}&limit=30&revision={revision}"
+        full = await server_search_client.get(path)
+        partial = await server_search_client.get(path, headers={"HX-Request": "true"})
+
+        assert full.status_code == 200
+        assert partial.status_code == 200
+        assert _rendered_entry_ids(full.text) == _rendered_entry_ids(partial.text)
+        assert len(_rendered_entry_ids(full.text)) == expected_size
+        assert f'data-revision="{revision}"' in full.text
+        assert f'data-revision="{revision}"' in partial.text
+        assert "_reader-phrasebook-snapshot" not in full.text
+        assert "/static/js/app.js" not in full.text
+        assert "corpus" not in partial.text
+
+    limit_100 = await server_search_client.get("/?limit=100")
+    assert len(_rendered_entry_ids(limit_100.text)) == 65
+    assert "Next page" not in limit_100.text
+
+    out_of_range = await server_search_client.get(f"/?page=4&revision={revision}")
+    assert "This page has no phrases." in out_of_range.text
+    assert "Previous page" in out_of_range.text
+    assert "First page" in out_of_range.text
+
+
+@pytest.mark.parametrize(("size", "has_next"), ((30, False), (31, True)))
+async def test_page_size_boundary_controls_next_navigation(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    size: int,
+    has_next: bool,
+) -> None:
+    document = _expanded_document(seed_document, size)
+    await _publish_fixture(database_resources, document, "Next boundary fixture")
+
+    response = await server_search_client.get("/?limit=30")
+
+    assert len(_rendered_entry_ids(response.text)) == 30
+    assert ("Next page" in response.text) is has_next
+
+
+async def test_enabled_reader_has_no_js_forms_and_encoded_navigation(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    query = 'a&b + / "quoted"'
+
+    response = await server_search_client.get(
+        "/", params={"q": query, "group": "connectors", "limit": 31}
+    )
+    decoded = unescape(response.text)
+
+    assert response.status_code == 200
+    assert 'method="get" action="/"' in response.text
+    assert '<label class="search-label" for="_reader-search">' in response.text
+    assert 'name="q" value="a&amp;b + / &#34;quoted&#34;"' in response.text
+    assert 'type="submit">Search</button>' in response.text
+    assert 'type="submit">Refresh words</button>' in response.text
+    assert "hx-get=" not in response.text
+    assert "q=a%26b+%2B+%2F+%22quoted%22" in decoded
+    assert 'name="group" value="connectors"' in response.text
+    assert "page=1" in decoded
+    assert "limit=31" in decoded
+    assert 'name="revision"' not in response.text
+
+
+async def test_direct_target_uses_shared_entry_markup_and_bounded_reference_urls(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, seed_document
+    )
+
+    full = await server_search_client.get(
+        f"/entries/geureonikka?revision={seeded.revision}"
+    )
+    partial = await server_search_client.get(
+        f"/entries/geureonikka?revision={seeded.revision}",
+        headers={"HX-Request": "true"},
+    )
+
+    for response in (full, partial):
+        assert response.status_code == 200
+        assert _rendered_entry_ids(response.text) == ["geureonikka"]
+        assert 'class="entry-gloss"' in response.text
+        assert 'class="usages"' in response.text
+        assert 'class="notes"' in response.text
+        assert "<em>saying</em>" in response.text
+        assert (
+            f'href="/entries/geuraeseo?revision={seeded.revision}#geuraeseo"'
+            in response.text
+        )
+        assert "Browse all phrases" in response.text
+        assert "_reader-phrasebook-snapshot" not in response.text
+        assert "/static/js/app.js" not in response.text
+    assert "<!doctype html>" in full.text
+    assert "<!doctype html>" not in partial.text
+    assert partial.text.count('id="_reader-phrasebook-list"') == 1
+
+
+async def test_ranked_group_runs_preserve_cross_group_order(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    changed = seed_document.model_copy(deep=True)
+    connectors = [entry for entry in changed.entries if entry.group == "connectors"]
+    reaction = next(entry for entry in changed.entries if entry.group == "reactions")
+    connectors[0].roman = "unique-needle"
+    reaction.gloss = "unique-needle"
+    connectors[1].usages[0].label = "unique-needle"
+    await _publish_fixture(database_resources, changed, "Ranked runs fixture")
+
+    response = await server_search_client.get("/", params={"q": "unique-needle"})
+
+    assert _rendered_entry_ids(response.text) == [
+        connectors[0].id,
+        reaction.id,
+        connectors[1].id,
+    ]
+    assert re.findall(r'<section class="group" id="([^"]+)"', response.text) == [
+        "_group-connectors-1",
+        "_group-reactions-2",
+        "_group-connectors-3",
+    ]
+
+
+async def test_enabled_reader_escapes_entry_group_and_reference_label_content(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    changed = seed_document.model_copy(deep=True)
+    changed.groups[0].description = "<b>group</b>"
+    source = changed.entries[0]
+    source.hangul = "<b>head</b>"
+    source.heardAs[0] = "<i>alias</i>"
+    source.usages[0].label = "<u>label</u>"
+    source.usages[0].example = "<span>example</span>"
+    source.usages[0].translation = "<img> *safe*"
+    source.usages[0].aside = "<aside>aside</aside>"
+    source.notes.breakdown = "<strong>breakdown</strong>"
+    target = next(entry for entry in changed.entries if entry.id == "geuraeseo")
+    target.hangul = "<mark>target</mark>"
+    target.roman = 'target "title"'
+    await _publish_fixture(database_resources, changed, "Escaped bounded fixture")
+
+    response = await server_search_client.get("/", params={"q": source.id})
+
+    for raw in (
+        "<b>group</b>",
+        "<b>head</b>",
+        "<i>alias</i>",
+        "<u>label</u>",
+        "<span>example</span>",
+        "<img>",
+        "<aside>aside</aside>",
+        "<strong>breakdown</strong>",
+        "<mark>target</mark>",
+    ):
+        assert raw not in response.text
+    assert "&lt;b&gt;group&lt;/b&gt;" in response.text
+    assert "&lt;i&gt;alias&lt;/i&gt;" in response.text
+    assert "<em>safe</em>" in response.text
+    assert "&lt;mark&gt;target&lt;/mark&gt;" in response.text
+    assert "target &#34;title&#34;" in response.text
+
+
+async def test_enabled_reader_keeps_internal_ids_outside_valid_content_ids(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    changed = seed_document.model_copy(deep=True)
+    changed.groups.append(
+        changed.groups[0].model_copy(
+            update={
+                "id": "reader-phrasebook-list",
+                "name": "Collision group",
+                "description": "Collision fixture",
+            }
+        )
+    )
+    changed.entries.append(
+        changed.entries[-1].model_copy(
+            deep=True,
+            update={"id": "reader-error", "group": "reader-phrasebook-list"},
+        )
+    )
+    await _publish_fixture(database_resources, changed, "Collision fixture")
+
+    response = await server_search_client.get(
+        "/", params={"group": "reader-phrasebook-list"}
+    )
+
+    assert 'id="_reader-phrasebook-list"' in response.text
+    assert 'id="_group-reader-phrasebook-list-1"' in response.text
+    assert '<article class="entry" id="reader-error"' in response.text
+    assert 'id="_reader-error"' not in response.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/?page=0",
+        "/?page=2147483648",
+        "/?limit=0",
+        "/?limit=101",
+        "/?revision=0",
+        "/?q=%00",
+        "/?group=%00",
+        f"/?q={'x' * 10_001}",
+        "/entries/Bad",
+    ),
+    ids=(
+        "page-zero",
+        "page-overflow",
+        "limit-zero",
+        "limit-overflow",
+        "revision-zero",
+        "query-nul",
+        "group-nul",
+        "query-too-long",
+        "invalid-target",
+    ),
+)
+async def test_enabled_reader_rejects_malformed_inputs_with_html(
+    server_search_client: AsyncClient,
+    server_search_resources: DatabaseResources,
+    path: str,
+) -> None:
+    def reject_sql(*args: object) -> None:
+        pytest.fail("invalid reader input reached SQL")
+
+    engine = server_search_resources.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", reject_sql)
+    try:
+        responses = [
+            await server_search_client.get(path),
+            await server_search_client.get(path, headers={"HX-Request": "true"}),
+        ]
+    finally:
+        event.remove(engine, "before_cursor_execute", reject_sql)
+
+    for index, response in enumerate(responses):
+        assert response.status_code == 422
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["vary"] == "HX-Request"
+        assert response.text.count('id="_reader-error"') == 1
+        assert 'role="alert"' in response.text
+        assert "Check the address or search values" in response.text
+        assert "<article" not in response.text
+        assert ("<!doctype html>" in response.text) is (index == 0)
+
+
+async def test_enabled_reader_handles_unknown_group_and_missing_target(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+
+    unknown_group = await server_search_client.get("/?group=unknown-group")
+    missing_targets = [
+        await server_search_client.get("/entries/missing-entry"),
+        await server_search_client.get(
+            "/entries/missing-entry", headers={"HX-Request": "true"}
+        ),
+    ]
+
+    assert unknown_group.status_code == 200
+    assert "No phrases matched." in unknown_group.text
+    assert _rendered_entry_ids(unknown_group.text) == []
+    for index, missing_target in enumerate(missing_targets):
+        assert missing_target.status_code == 404
+        assert 'id="_reader-error"' in missing_target.text
+        assert "Phrase not found" in missing_target.text
+        assert "Browse phrases" in missing_target.text
+        assert ("<!doctype html>" in missing_target.text) is (index == 0)
+
+
+async def test_enabled_reader_unseeded_errors_are_html(
+    server_search_client: AsyncClient,
+) -> None:
+    responses = [
+        await server_search_client.get("/"),
+        await server_search_client.get("/", headers={"HX-Request": "true"}),
+    ]
+
+    for index, response in enumerate(responses):
+        assert response.status_code == 503
+        assert response.headers["cache-control"] == "no-store"
+        assert response.text.count('id="_reader-error"') == 1
+        assert "published corpus is not initialized" in response.text
+        assert ("<!doctype html>" in response.text) is (index == 0)
+
+
+@pytest.mark.parametrize("materialization_state", ("missing", "wrong-format"))
+async def test_enabled_reader_reports_unavailable_search_materialization(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    materialization_state: str,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    async with database_resources.session_factory() as session, session.begin():
+        if materialization_state == "missing":
+            await session.execute(delete(RevisionMaterialization))
+        else:
+            await session.execute(
+                update(RevisionMaterialization).values(format_version=2)
+            )
+
+    responses = [
+        await server_search_client.get("/"),
+        await server_search_client.get("/", headers={"HX-Request": "true"}),
+    ]
+
+    for index, response in enumerate(responses):
+        assert response.status_code == 503
+        assert 'id="_reader-error"' in response.text
+        assert "Phrasebook unavailable" in response.text
+        assert "Refresh words" in response.text
+        assert "_reader-phrasebook-list" not in response.text
+        assert ("<!doctype html>" in response.text) is (index == 0)
+
+
+async def test_enabled_reader_reports_storage_failure_as_html() -> None:
+    application = create_app(
+        Settings(
+            database_url="postgresql://unused:unused@127.0.0.1:1/k_recall_test",
+            reader_server_search=True,
+        )
+    )
+    async with (
+        application.router.lifespan_context(application),
+        AsyncClient(
+            transport=ASGITransport(app=application), base_url="http://test"
+        ) as client,
+    ):
+        responses = [
+            await client.get("/"),
+            await client.get("/", headers={"HX-Request": "true"}),
+        ]
+
+    for index, response in enumerate(responses):
+        assert response.status_code == 503
+        assert response.headers["cache-control"] == "no-store"
+        assert 'id="_reader-error"' in response.text
+        assert "published search is unavailable" in response.text
+        assert ("<!doctype html>" in response.text) is (index == 0)
+
+
+@pytest.mark.parametrize(
+    ("path", "maximum_selects"),
+    (("/?limit=30", 8), ("/entries/geureonikka", 6)),
+)
+async def test_enabled_reader_uses_bounded_selects_without_corpus_json(
+    server_search_client: AsyncClient,
+    server_search_resources: DatabaseResources,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    path: str,
+    maximum_selects: int,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    statements: list[str] = []
+
+    def capture_sql(
+        connection: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    engine = server_search_resources.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture_sql)
+    try:
+        response = await server_search_client.get(path)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_sql)
+
+    assert response.status_code == 200
+    assert statements
+    assert len(statements) <= maximum_selects
+    assert not any(".corpus" in statement for statement in statements)
+    assert "_reader-phrasebook-snapshot" not in response.text
+
+
+async def test_stale_page_and_target_errors_offer_safe_refresh_actions(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    first_revision = await _publish_fixture(
+        database_resources, seed_document, "Initial stale fixture"
+    )
+    changed = seed_document.model_copy(deep=True)
+    changed.entries[0].gloss = "Changed after first request"
+    current_revision = await _publish_fixture(
+        database_resources, changed, "Current stale fixture"
+    )
+
+    stale_page = await server_search_client.get(
+        "/",
+        params={
+            "q": "a&b + /",
+            "group": "connectors",
+            "page": 2,
+            "limit": 31,
+            "revision": first_revision,
+        },
+    )
+    stale_target = await server_search_client.get(
+        f"/entries/geureonikka?revision={first_revision}",
+        headers={"HX-Request": "true"},
+    )
+    decoded_page = unescape(stale_page.text)
+
+    for response in (stale_page, stale_target):
+        assert response.status_code == 409
+        assert response.headers["cache-control"] == "no-store"
+        assert response.text.count('id="_reader-error"') == 1
+        assert f'data-current-revision="{current_revision}"' in response.text
+        assert "_reader-phrasebook-list" not in response.text
+    assert "q=a%26b+%2B+%2F" in decoded_page
+    assert "group=connectors" in decoded_page
+    assert "page=1" in decoded_page
+    assert "limit=31" in decoded_page
+    refresh_href = re.search(r'<a href="([^"]+)">Refresh words</a>', stale_page.text)
+    assert refresh_href is not None
+    assert "revision=" not in unescape(refresh_href.group(1))
+    assert 'href="/entries/geureonikka#geureonikka">Retry phrase</a>' in (
+        stale_target.text
+    )

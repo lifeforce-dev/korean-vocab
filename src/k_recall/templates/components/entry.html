@@ -4,11 +4,12 @@
   {%- endfor -%}
 {%- endmacro %}
 
-{% macro render_references(reference_ids, entries_by_id) -%}
+{% macro render_references(reference_ids, reference_labels, reference_urls=None) -%}
   {%- for reference_id in reference_ids -%}
-    {%- set target = entries_by_id.get(reference_id) -%}
+    {%- set target = reference_labels.get(reference_id) -%}
     {%- if target -%}
-      <a class="entry-link" href="#{{ target.id }}" lang="ko" title="{{ target.roman }}">{{ target.hangul }}</a>
+      {%- set target_url = reference_urls.get(reference_id) if reference_urls else none -%}
+      <a class="entry-link" href="{{ target_url if target_url else '#' ~ target.id }}" lang="ko" title="{{ target.roman }}">{{ target.hangul }}</a>
     {%- else -%}
       {{ reference_id }}
     {%- endif -%}
@@ -16,7 +17,7 @@
   {%- endfor -%}
 {%- endmacro %}
 
-{% macro render_entry(entry, group, entries_by_id, emphasis_segments) -%}
+{% macro render_entry(entry, group, reference_labels, emphasis_segments, reference_urls=None) -%}
 <article class="entry" id="{{ entry.id }}" data-entry-id="{{ entry.id }}" data-group="{{ entry.group }}">
   <div class="entry-head">
     <h3 class="entry-hangul" lang="ko">{{ entry.hangul }}</h3>
@@ -44,10 +45,10 @@
       <span class="note-label">tone</span><span class="note-text">{{ entry.notes.tone }}</span>
     {% endif %}
     {% if entry.notes.related is not none %}
-      <span class="note-label">see also</span><span class="note-text">{{ render_references(entry.notes.related, entries_by_id) }}</span>
+      <span class="note-label">see also</span><span class="note-text">{{ render_references(entry.notes.related, reference_labels, reference_urls) }}</span>
     {% endif %}
     {% if entry.notes.confusable is not none %}
-      <span class="note-label">confusable</span><span class="note-text">{{ render_references(entry.notes.confusable, entries_by_id) }}</span>
+      <span class="note-label">confusable</span><span class="note-text">{{ render_references(entry.notes.confusable, reference_labels, reference_urls) }}</span>
     {% endif %}
     {% if entry.notes.extra is not none %}
       <p class="note-extra">{{ entry.notes.extra }}</p>

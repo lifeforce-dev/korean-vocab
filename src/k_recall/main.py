@@ -22,8 +22,13 @@ from k_recall.publishing import (
 )
 from k_recall.routers import publishing_router, reader_router
 from k_recall.routers.publishing import safe_validation_errors
-from k_recall.routers.reader import READER_HEADERS
+from k_recall.routers.reader import (
+    READER_HEADERS,
+    is_server_reader_request,
+    reader_error_response,
+)
 from k_recall.schemas import CorpusResponse, HealthResponse
+from k_recall.search_service import EntryNotFoundError
 from k_recall.service import (
     StorageUnavailableError,
     UnseededCorpusError,
@@ -65,9 +70,17 @@ class PublishingHeadersMiddleware:
         await self._app(scope, receive, send_with_headers)
 
 
-async def publication_error_handler(request: Request, error: Exception) -> JSONResponse:
+async def publication_error_handler(request: Request, error: Exception) -> Response:
     """Map publication failures without returning submitted values or storage errors."""
     if isinstance(error, RevisionConflictError):
+        if is_server_reader_request(request):
+            return reader_error_response(
+                request,
+                status_code=status.HTTP_409_CONFLICT,
+                heading="The phrasebook changed",
+                message="Refresh words to use the current published revision.",
+                current_revision=error.current_revision,
+            )
         return JSONResponse(
             status_code=409,
             content={"detail": str(error), "current_revision": error.current_revision},
@@ -88,13 +101,20 @@ async def publication_error_handler(request: Request, error: Exception) -> JSONR
     return JSONResponse(status_code=404, content={"detail": "revision was not found"})
 
 
-async def validation_error_handler(request: Request, error: Exception) -> JSONResponse:
+async def validation_error_handler(request: Request, error: Exception) -> Response:
     """Remove submitted path/query values from owner API validation failures."""
     if not isinstance(error, RequestValidationError):
         return JSONResponse(status_code=422, content={"detail": "invalid request"})
     if request.url.path.startswith("/api/publishing"):
         return JSONResponse(
             status_code=422, content={"detail": safe_validation_errors(error.errors())}
+        )
+    if is_server_reader_request(request):
+        return reader_error_response(
+            request,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            heading="Check this request",
+            message="Check the address or search values, then try again.",
         )
     return await request_validation_exception_handler(request, error)
 
@@ -124,9 +144,7 @@ async def corpus_endpoint(
     return await read_published_corpus(session)
 
 
-async def storage_unavailable_handler(
-    request: Request, error: Exception
-) -> JSONResponse:
+async def storage_unavailable_handler(request: Request, error: Exception) -> Response:
     """Map storage failures to a sanitized unavailable response."""
     detail = (
         str(error)
@@ -136,7 +154,7 @@ async def storage_unavailable_handler(
     return _error_response(request, status.HTTP_503_SERVICE_UNAVAILABLE, detail)
 
 
-async def unseeded_corpus_handler(request: Request, error: Exception) -> JSONResponse:
+async def unseeded_corpus_handler(request: Request, error: Exception) -> Response:
     """Map an empty published head to a retryable unavailable response."""
     detail = (
         str(error)
@@ -146,9 +164,7 @@ async def unseeded_corpus_handler(request: Request, error: Exception) -> JSONRes
     return _error_response(request, status.HTTP_503_SERVICE_UNAVAILABLE, detail)
 
 
-async def unsupported_corpus_handler(
-    request: Request, error: Exception
-) -> JSONResponse:
+async def unsupported_corpus_handler(request: Request, error: Exception) -> Response:
     """Map unsupported stored JSON to a conflict response."""
     detail = (
         str(error)
@@ -203,10 +219,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_exception_handler(
         UnsupportedCorpusSchemaError, unsupported_corpus_handler
     )
+    application.add_exception_handler(EntryNotFoundError, entry_not_found_handler)
     return application
 
 
-def _error_response(request: Request, status_code: int, detail: str) -> JSONResponse:
+async def entry_not_found_handler(request: Request, error: Exception) -> Response:
+    """Map an absent direct reader target to an accessible page or fragment."""
+    return reader_error_response(
+        request,
+        status_code=status.HTTP_404_NOT_FOUND,
+        heading="Phrase not found",
+        message="This phrase is not in the current published phrasebook.",
+    )
+
+
+def _error_response(request: Request, status_code: int, detail: str) -> Response:
+    if is_server_reader_request(request):
+        return reader_error_response(
+            request,
+            status_code=status_code,
+            heading="Phrasebook unavailable",
+            message=f"{detail}. Refresh words or try again.",
+        )
     headers: dict[str, str] | None = None
     if request.url.path == "/api/corpus":
         headers = {"Cache-Control": "no-store"}

@@ -1,0 +1,15 @@
+{#
+Context:
+- error_heading: str containing a safe error heading.
+- error_message: str containing a safe error explanation.
+- current_revision: int | None for stale-request metadata.
+- retry_url and retry_label: str for a safe retry action.
+- browse_url: str for a normal phrasebook reset.
+Rendered by reader exception handlers as an error partial or inside the full page.
+#}
+<main id="_reader-error" class="reader-error" role="alert"{% if current_revision %} data-current-revision="{{ current_revision }}"{% endif %}>
+  <h1>{{ error_heading }}</h1>
+  <p>{{ error_message }}</p>
+  <a href="{{ retry_url }}">{{ retry_label }}</a>
+  <a href="{{ browse_url }}">Browse phrases</a>
+</main>

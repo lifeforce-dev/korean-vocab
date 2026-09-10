@@ -3,5 +3,13 @@
 {% block title %}Korean phrases{% endblock %}
 
 {% block content %}
-  {% include "partials/phrasebook.html" %}
+  {% if legacy_reader | default(corpus_snapshot is defined) %}
+    {% include "partials/phrasebook_legacy.html" %}
+  {% elif error_heading is defined %}
+    {% include "partials/reader_error.html" %}
+  {% elif target_detail is defined %}
+    {% include "partials/entry_detail.html" %}
+  {% else %}
+    {% include "partials/phrasebook.html" %}
+  {% endif %}
 {% endblock %}

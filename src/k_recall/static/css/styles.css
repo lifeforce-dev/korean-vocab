@@ -139,6 +139,7 @@ a:focus-visible {
   font-size: 1.05rem;
 }
 
+.search-button,
 .refresh-button,
 .chip {
   border: 1px solid var(--color-rule);
@@ -150,6 +151,22 @@ a:focus-visible {
   cursor: pointer;
 }
 
+.reader-forms {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.search-form {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.search-label {
+  color: var(--color-ink-soft);
+  font-size: var(--size-small);
+}
+
+.search-button,
 .refresh-button {
   justify-self: start;
   padding: 0.55rem 0.75rem;
@@ -189,7 +206,8 @@ a:focus-visible {
   content: "";
 }
 
-.chip[aria-pressed="true"] {
+.chip[aria-pressed="true"],
+.chip[aria-current="page"] {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
@@ -363,6 +381,34 @@ a:focus-visible {
   color: var(--color-ink-soft);
 }
 
+.page-status {
+  margin: 1rem 0 0;
+  color: var(--color-ink-soft);
+  font-size: var(--size-small);
+}
+
+.pagination,
+.reader-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 2rem;
+}
+
+.reader-error {
+  display: grid;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: var(--measure);
+  margin: 3rem auto;
+  padding: 0 1rem;
+}
+
+.reader-error h1,
+.reader-error p {
+  margin: 0;
+}
+
 .entry.is-highlighted {
   animation: entry-highlight 1.6s ease-out;
 }
@@ -378,6 +424,11 @@ a:focus-visible {
 }
 
 @media (min-width: 768px) {
+  .reader-forms {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    align-items: end;
+  }
+
   .bar-controls {
     grid-template-columns: minmax(0, 1fr) max-content;
   }

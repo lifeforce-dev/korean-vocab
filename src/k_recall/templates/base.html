@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;700&amp;family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,600;1,400&amp;display=swap">
   <link rel="stylesheet" href="{{ url_for('static', path='/css/styles.css').path }}">
   <script defer src="{{ url_for('static', path='/js/vendor/htmx.min.js').path }}"></script>
-  <script type="module" src="{{ url_for('static', path='/js/app.js').path }}"></script>
+  {% if legacy_reader | default(corpus_snapshot is defined) %}<script type="module" src="{{ url_for('static', path='/js/app.js').path }}"></script>{% endif %}
 </head>
 <body>
   <div id="_reader-notifications" aria-live="polite"></div>

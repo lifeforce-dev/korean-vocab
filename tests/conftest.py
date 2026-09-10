@@ -8,6 +8,7 @@ from typing import cast
 
 import pytest
 from alembic.config import Config
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import create_engine, delete, text
@@ -152,4 +153,39 @@ async def api_client(test_settings: Settings) -> AsyncIterator[AsyncClient]:
             base_url="http://test",
         ) as client,
     ):
+        yield client
+
+
+@pytest.fixture(scope="session")
+def server_search_settings(test_settings: Settings) -> Settings:
+    return test_settings.model_copy(update={"reader_server_search": True})
+
+
+@pytest.fixture
+async def server_search_application(
+    server_search_settings: Settings,
+) -> AsyncIterator[FastAPI]:
+    application = create_app(server_search_settings)
+    async with application.router.lifespan_context(application):
+        yield application
+
+
+@pytest.fixture
+def server_search_resources(
+    server_search_application: FastAPI,
+) -> DatabaseResources:
+    resources = server_search_application.state.database_resources
+    if not isinstance(resources, DatabaseResources):
+        pytest.fail("server search database resources are required")
+    return resources
+
+
+@pytest.fixture
+async def server_search_client(
+    server_search_application: FastAPI,
+) -> AsyncIterator[AsyncClient]:
+    async with AsyncClient(
+        transport=ASGITransport(app=server_search_application),
+        base_url="http://test",
+    ) as client:
         yield client
