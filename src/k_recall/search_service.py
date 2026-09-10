@@ -121,7 +121,12 @@ async def _resolve_revision(session: AsyncSession, expected: int | None) -> int:
     return head.revision
 
 
-async def read_search_page(session: AsyncSession, request: SearchRequest) -> SearchPage:
+async def read_search_page(
+    session: AsyncSession,
+    request: SearchRequest,
+    *,
+    clear_missing_group: bool = False,
+) -> SearchPage:
     """Return one bounded page pinned to the initially resolved published head.
 
     Raises:
@@ -134,6 +139,9 @@ async def read_search_page(session: AsyncSession, request: SearchRequest) -> Sea
     offset = (request.page - 1) * request.limit
     try:
         revision = await _resolve_revision(session, request.revision)
+        groups = await load_groups(session, revision)
+        if clear_missing_group and not any(item.id == group for item in groups):
+            group = None
         identities = await select_direct_page(
             session,
             revision=revision,
@@ -169,7 +177,6 @@ async def read_search_page(session: AsyncSession, request: SearchRequest) -> Sea
         )
         if len(entries) != len(selected):
             raise StorageUnavailableError("published search is unavailable")
-        groups = await load_groups(session, revision)
         return SearchPage(
             revision=revision,
             q=request.q,

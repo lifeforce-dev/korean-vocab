@@ -11,9 +11,11 @@ Context:
 - previous_url, next_url: str | None for normal page navigation.
 - first_page_url: str for an out-of-range reset.
 - emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
+- groups and group_urls: bounded current groups and their navigation URLs.
 Rendered by GET / as the bounded result partial or inside the full page.
 #}
 {% from "components/entry.html" import render_entry %}
+{% from "components/reader_controls.html" import request_attributes, group_links %}
 <main
   id="_reader-phrasebook-list"
   class="list"
@@ -25,6 +27,7 @@ Rendered by GET / as the bounded result partial or inside the full page.
   data-limit="{{ limit }}"
   data-has-more="{{ 'true' if has_more else 'false' }}"
 >
+  <template data-reader-groups>{{ group_links(groups, group_urls, selected_group) }}</template>
   <p class="page-status">Page {{ page }}</p>
   {% for group, matches, group_dom_id in group_runs %}
     <section class="group" id="{{ group_dom_id }}" data-group="{{ group.id }}">
@@ -40,8 +43,8 @@ Rendered by GET / as the bounded result partial or inside the full page.
     <p class="empty">{% if page > 1 %}This page has no phrases.{% else %}No phrases matched.{% endif %}</p>
   {% endfor %}
   <nav class="pagination" aria-label="Result pages">
-    {% if previous_url %}<a rel="prev" href="{{ previous_url }}">Previous page</a>{% endif %}
-    {% if page > 1 %}<a href="{{ first_page_url }}">First page</a>{% endif %}
-    {% if next_url %}<a rel="next" href="{{ next_url }}">Next page</a>{% endif %}
+    {% if previous_url %}<a rel="prev" href="{{ previous_url }}" {{ request_attributes(previous_url) }}>Previous page</a>{% endif %}
+    {% if page > 1 %}<a href="{{ first_page_url }}" {{ request_attributes(first_page_url) }}>First page</a>{% endif %}
+    {% if next_url %}<a rel="next" href="{{ next_url }}" {{ request_attributes(next_url) }}>Next page</a>{% endif %}
   </nav>
 </main>

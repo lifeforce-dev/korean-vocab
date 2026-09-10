@@ -3,9 +3,11 @@
 import json
 import re
 from html import unescape
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import delete, event, update
 from sqlalchemy.engine import Connection
 from starlette.requests import Request
@@ -20,6 +22,94 @@ from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
 from k_recall.templating import templates
+
+
+class _ReaderLinks(HTMLParser):
+    links: dict[str, str]
+    _href: str | None
+    _label: list[str]
+
+    def __init__(self, html: str) -> None:
+        super().__init__()
+        self.links = {}
+        self._href = None
+        self._label = []
+        self.feed(html)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._href = dict(attrs).get("href")
+            self._label = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._label.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._href is not None:
+            self.links["".join(self._label).strip()] = self._href
+            self._href = None
+
+
+def _assert_reader_headers(response: Response) -> None:
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["vary"] == "HX-Request"
+    policy = {
+        words[0]: set(words[1:])
+        for directive in response.headers["content-security-policy"].split(";")
+        if (words := directive.split())
+    }
+    for directive in (
+        "default-src",
+        "script-src",
+        "connect-src",
+        "form-action",
+        "img-src",
+    ):
+        assert policy[directive] == {"'self'"}
+    for directive in ("base-uri", "frame-ancestors"):
+        assert policy[directive] == {"'none'"}
+    assert policy["style-src"] == {"'self'", "https://fonts.googleapis.com"}
+    assert policy["font-src"] == {"https://fonts.gstatic.com"}
+
+
+async def test_page_hrefs_preserve_filters_limit_and_revision_after_publication(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    document = _expanded_document(seed_document, 65)
+    query = 'unique & / "query"'
+    for entry in document.entries:
+        entry.gloss = query
+    group = document.entries[-1].group
+    expected_ids = [entry.id for entry in document.entries if entry.group == group]
+    revision = await _publish_fixture(database_resources, document, "Link fixture")
+    response = await server_search_client.get(
+        "/", params={"q": query, "group": group, "page": 2, "limit": 7}
+    )
+    links = _ReaderLinks(response.text).links
+
+    for label, page in (("Next page", 3), ("Previous page", 1), ("First page", 1)):
+        href = links[label]
+        assert parse_qs(urlsplit(href).query) == {
+            "q": [query],
+            "group": [group],
+            "page": [str(page)],
+            "limit": ["7"],
+            "revision": [str(revision)],
+        }
+        followed = await server_search_client.get(href)
+        assert followed.status_code == 200
+        assert (
+            _rendered_entry_ids(followed.text)
+            == expected_ids[(page - 1) * 7 : page * 7]
+        )
+
+    await _publish_fixture(database_resources, document, "Advance head")
+    stale = await server_search_client.get(links["Next page"])
+    assert stale.status_code == 409
+    _assert_reader_headers(stale)
 
 
 async def _publish_fixture(
@@ -64,6 +154,7 @@ async def test_navigation_and_htmx_share_one_published_revision(
 
     for response in (full, partial):
         assert response.status_code == 200
+        _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["vary"] == "HX-Request"
         assert response.headers["content-security-policy"].startswith(
@@ -171,7 +262,7 @@ def test_templates_accept_the_prior_reader_context(
     full = templates.get_template("pages/phrasebook.html").render(context)
     partial = templates.get_template("partials/phrasebook.html").render(context)
 
-    assert "/static/js/app.js" in full
+    assert "/static/js/legacy_app.js" in full
     assert full.count('id="_reader-phrasebook"') == 1
     assert partial.count('id="_reader-phrasebook"') == 1
     assert "_reader-phrasebook-snapshot" in full
@@ -216,6 +307,7 @@ async def test_reader_errors_keep_refresh_cache_headers(
     for headers in ({}, {"HX-Request": "true"}):
         response = await api_client.get("/", headers=headers)
         assert response.status_code == 503
+        _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["vary"] == "HX-Request"
         assert response.json() == {"detail": "published corpus is not initialized"}
@@ -277,13 +369,34 @@ async def test_bounded_full_and_fragment_pages_share_ids_order_and_revision(
 
         assert full.status_code == 200
         assert partial.status_code == 200
+        _assert_reader_headers(full)
+        _assert_reader_headers(partial)
         assert _rendered_entry_ids(full.text) == _rendered_entry_ids(partial.text)
         assert len(_rendered_entry_ids(full.text)) == expected_size
         assert f'data-revision="{revision}"' in full.text
         assert f'data-revision="{revision}"' in partial.text
         assert "_reader-phrasebook-snapshot" not in full.text
-        assert "/static/js/app.js" not in full.text
+        assert "/static/js/app.js" in full.text
         assert "corpus" not in partial.text
+        assert "<!doctype html>" in full.text
+        assert '<html lang="en">' in full.text
+        result = re.search(r"<main\b.*?</main>", full.text, re.DOTALL)
+        assert result is not None
+        assert 'id="_reader-search"' in full.text[: result.start()]
+        assert "<input" not in result.group()
+        assert partial.text.strip().startswith("<main")
+        assert partial.text.strip().endswith("</main>")
+        assert partial.text.count('id="_reader-phrasebook-list"') == 1
+        for forbidden in (
+            "<!doctype",
+            "<html",
+            "<head",
+            "<body",
+            "<script",
+            "<input",
+            "<form",
+        ):
+            assert forbidden not in partial.text
 
     limit_100 = await server_search_client.get("/?limit=100")
     assert len(_rendered_entry_ids(limit_100.text)) == 65
@@ -331,7 +444,7 @@ async def test_enabled_reader_has_no_js_forms_and_encoded_navigation(
     assert 'name="q" value="a&amp;b + / &#34;quoted&#34;"' in response.text
     assert 'type="submit">Search</button>' in response.text
     assert 'type="submit">Refresh words</button>' in response.text
-    assert "hx-get=" not in response.text
+    assert 'hx-get="/"' in response.text
     assert "q=a%26b+%2B+%2F+%22quoted%22" in decoded
     assert 'name="group" value="connectors"' in response.text
     assert "page=1" in decoded
@@ -358,6 +471,7 @@ async def test_direct_target_uses_shared_entry_markup_and_bounded_reference_urls
 
     for response in (full, partial):
         assert response.status_code == 200
+        _assert_reader_headers(response)
         assert _rendered_entry_ids(response.text) == ["geureonikka"]
         assert 'class="entry-gloss"' in response.text
         assert 'class="usages"' in response.text
@@ -369,7 +483,8 @@ async def test_direct_target_uses_shared_entry_markup_and_bounded_reference_urls
         )
         assert "Browse all phrases" in response.text
         assert "_reader-phrasebook-snapshot" not in response.text
-        assert "/static/js/app.js" not in response.text
+    assert "/static/js/app.js" in full.text
+    assert "/static/js/app.js" not in partial.text
     assert "<!doctype html>" in full.text
     assert "<!doctype html>" not in partial.text
     assert partial.text.count('id="_reader-phrasebook-list"') == 1
@@ -484,6 +599,7 @@ async def test_enabled_reader_keeps_internal_ids_outside_valid_content_ids(
         "/?limit=0",
         "/?limit=101",
         "/?revision=0",
+        "/?refresh=invalid",
         "/?q=%00",
         "/?group=%00",
         f"/?q={'x' * 10_001}",
@@ -495,6 +611,7 @@ async def test_enabled_reader_keeps_internal_ids_outside_valid_content_ids(
         "limit-zero",
         "limit-overflow",
         "revision-zero",
+        "invalid-refresh",
         "query-nul",
         "group-nul",
         "query-too-long",
@@ -521,6 +638,7 @@ async def test_enabled_reader_rejects_malformed_inputs_with_html(
 
     for index, response in enumerate(responses):
         assert response.status_code == 422
+        _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["vary"] == "HX-Request"
         assert response.text.count('id="_reader-error"') == 1
@@ -550,6 +668,7 @@ async def test_enabled_reader_handles_unknown_group_and_missing_target(
     assert _rendered_entry_ids(unknown_group.text) == []
     for index, missing_target in enumerate(missing_targets):
         assert missing_target.status_code == 404
+        _assert_reader_headers(missing_target)
         assert 'id="_reader-error"' in missing_target.text
         assert "Phrase not found" in missing_target.text
         assert "Browse phrases" in missing_target.text
@@ -566,6 +685,7 @@ async def test_enabled_reader_unseeded_errors_are_html(
 
     for index, response in enumerate(responses):
         assert response.status_code == 503
+        _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
         assert response.text.count('id="_reader-error"') == 1
         assert "published corpus is not initialized" in response.text
@@ -595,6 +715,7 @@ async def test_enabled_reader_reports_unavailable_search_materialization(
 
     for index, response in enumerate(responses):
         assert response.status_code == 503
+        _assert_reader_headers(response)
         assert 'id="_reader-error"' in response.text
         assert "Phrasebook unavailable" in response.text
         assert "Refresh words" in response.text
@@ -622,6 +743,7 @@ async def test_enabled_reader_reports_storage_failure_as_html() -> None:
 
     for index, response in enumerate(responses):
         assert response.status_code == 503
+        _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
         assert 'id="_reader-error"' in response.text
         assert "published search is unavailable" in response.text
@@ -700,6 +822,7 @@ async def test_stale_page_and_target_errors_offer_safe_refresh_actions(
 
     for response in (stale_page, stale_target):
         assert response.status_code == 409
+        _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
         assert response.text.count('id="_reader-error"') == 1
         assert f'data-current-revision="{current_revision}"' in response.text
@@ -708,9 +831,9 @@ async def test_stale_page_and_target_errors_offer_safe_refresh_actions(
     assert "group=connectors" in decoded_page
     assert "page=1" in decoded_page
     assert "limit=31" in decoded_page
-    refresh_href = re.search(r'<a href="([^"]+)">Refresh words</a>', stale_page.text)
-    assert refresh_href is not None
-    assert "revision=" not in unescape(refresh_href.group(1))
-    assert 'href="/entries/geureonikka#geureonikka">Retry phrase</a>' in (
-        stale_target.text
+    refresh_href = _ReaderLinks(stale_page.text).links["Refresh words"]
+    assert "revision=" not in refresh_href
+    assert parse_qs(urlsplit(refresh_href).query)["refresh"] == ["true"]
+    assert _ReaderLinks(stale_target.text).links["Retry phrase"] == (
+        "/entries/geureonikka#geureonikka"
     )

@@ -58,6 +58,7 @@ def test_settings(database_urls: tuple[str, str], owner_token: str) -> Settings:
         database_url=test_database_url,
         test_database_url=test_database_url,
         publish_token_sha256=SecretStr(token_digest(owner_token)),
+        reader_server_search=False,
     )
 
 

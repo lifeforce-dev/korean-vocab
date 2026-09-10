@@ -69,6 +69,7 @@ async def reader_endpoint(
     page: str = "1",
     limit: str = "30",
     revision: str | None = None,
+    refresh: bool = False,
 ) -> Response:
     """Render the selected legacy or bounded reader representation."""
     if not _server_search_enabled(request):
@@ -86,7 +87,9 @@ async def reader_endpoint(
         strict=False,
     )
     request.state.reader_request = search_request
-    search_page = await read_search_page(session, search_request)
+    search_page = await read_search_page(
+        session, search_request, clear_missing_group=refresh
+    )
     context = _page_context(request, search_page)
     template_name = (
         "partials/entry_list.html" if hx_request == "true" else "pages/phrasebook.html"
@@ -164,6 +167,7 @@ def reader_error_response(
             group=reader_request.group,
             page=1,
             limit=reader_request.limit,
+            refresh=True,
         )
     elif isinstance(reader_request, TargetRequest):
         retry_url = _url(
@@ -339,6 +343,7 @@ def _reader_url(
     page: int = 1,
     limit: int = 30,
     revision: int | None = None,
+    refresh: bool = False,
 ) -> str:
     parameters: dict[str, str | int] = {"page": page, "limit": limit}
     if q:
@@ -347,6 +352,8 @@ def _reader_url(
         parameters["group"] = group
     if revision is not None:
         parameters["revision"] = revision
+    if refresh:
+        parameters["refresh"] = "true"
     return _url(request.url_for("reader").path, parameters)
 
 

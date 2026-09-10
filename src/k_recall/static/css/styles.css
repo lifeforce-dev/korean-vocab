@@ -181,7 +181,8 @@ a:focus-visible {
   display: none;
 }
 
-.htmx-request.htmx-indicator {
+.htmx-request.htmx-indicator,
+.htmx-indicator.is-pending {
   display: inline;
 }
 
@@ -407,6 +408,16 @@ a:focus-visible {
 .reader-error h1,
 .reader-error p {
   margin: 0;
+}
+
+.bar .reader-error {
+  gap: 0.25rem;
+  margin: 0;
+  padding: 0;
+}
+
+.bar .reader-error h1 {
+  font-size: var(--size-body);
 }
 
 .entry.is-highlighted {

@@ -45,6 +45,33 @@ from tests.search_support import fixture_corpus
 from tests.test_search_repository import capture_reads
 
 
+@pytest.mark.parametrize("clear_missing_group", [False, True])
+async def test_only_explicit_refresh_clears_a_missing_group_before_selection(
+    database_resources: DatabaseResources,
+    seeded_revision: int,
+    clear_missing_group: bool,
+) -> None:
+    async with database_resources.session() as session:
+        page = await read_search_page(
+            session,
+            SearchRequest(q="exactly", group="removed-group"),
+            clear_missing_group=clear_missing_group,
+        )
+        retained = await read_search_page(
+            session,
+            SearchRequest(q="exactly", group="reactions"),
+            clear_missing_group=True,
+        )
+
+    assert page.revision == seeded_revision
+    assert page.group == (None if clear_missing_group else "removed-group")
+    assert [match.entry.id for match in page.matches] == (
+        ["maja", "geureonikka"] if clear_missing_group else []
+    )
+    assert retained.group == "reactions"
+    assert [match.entry.id for match in retained.matches] == ["maja"]
+
+
 @pytest.mark.parametrize("field", ["page", "limit", "revision"])
 @pytest.mark.parametrize("value", [True, False, 0, -1, 1.0, "1", MAX_REVISION + 1])
 async def test_invalid_numbers_fail_before_sql(

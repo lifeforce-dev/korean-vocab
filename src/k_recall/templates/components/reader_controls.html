@@ -1,0 +1,9 @@
+{% macro request_attributes(url) -%}
+hx-get="{{ url }}" hx-target="#_reader-phrasebook-list" hx-swap="outerHTML swap:0 settle:0" hx-sync="#_reader-page:replace" hx-indicator="#_reader-pending"
+{%- endmacro %}
+
+{% macro group_links(groups, group_urls, selected_group) -%}
+  {% for group in groups %}
+    <a class="chip" href="{{ group_urls[group.id] }}" data-group="{{ group.id }}" {{ request_attributes(group_urls[group.id]) }}{% if group.id == selected_group %} aria-current="page"{% endif %}>{{ group.name }}</a>
+  {% endfor %}
+{%- endmacro %}

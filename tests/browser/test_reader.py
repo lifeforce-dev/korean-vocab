@@ -1,16 +1,19 @@
 """Browser tests for local search and HTMX reader refreshes."""
 
+import asyncio
 import json
+import logging
 import re
 import socket
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Generator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from os import getpid
 from threading import Thread
 from typing import Literal
 
 import pytest
 import uvicorn
-from playwright.async_api import Page, async_playwright, expect
+from playwright.async_api import Page, Route, async_playwright, expect
 
 from k_recall.config import Settings
 from k_recall.database import DatabaseResources
@@ -18,7 +21,7 @@ from k_recall.main import create_app
 from k_recall.materialization import materialize_revision
 from k_recall.models import PublishedState
 from k_recall.repository import add_revision
-from k_recall.schemas import CorpusDocument
+from k_recall.schemas import CorpusDocument, Notes, Usage
 from k_recall.service import seed_initial_corpus
 from tests.search_support import fixture_corpus
 
@@ -36,11 +39,12 @@ COLLISION_ENTRY_IDS = (
     "reader-search",
     "a" * 64,
 )
+logger = logging.getLogger(__name__)
 
 
-@pytest.fixture(scope="module")
-def browser_base_url(test_settings: Settings) -> Iterator[str]:
-    application = create_app(test_settings)
+@contextmanager
+def _browser_server(settings: Settings) -> Generator[str]:
+    application = create_app(settings)
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", 0))
@@ -56,11 +60,29 @@ def browser_base_url(test_settings: Settings) -> Iterator[str]:
         daemon=True,
     )
     thread.start()
-    yield f"http://127.0.0.1:{port}"
-    server.should_exit = True
-    thread.join(timeout=10)
-    listener.close()
-    assert not thread.is_alive()
+    logger.info("Reader verification started: pid=%s port=%s", getpid(), port)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        listener.close()
+        assert not thread.is_alive()
+        with socket.socket() as probe:
+            assert probe.connect_ex(("127.0.0.1", port)) != 0
+        logger.info("Reader verification stopped: pid=%s port=%s", getpid(), port)
+
+
+@pytest.fixture(scope="module")
+def browser_base_url(test_settings: Settings) -> Iterator[str]:
+    with _browser_server(test_settings) as url:
+        yield url
+
+
+@pytest.fixture(scope="module")
+def server_browser_url(server_search_settings: Settings) -> Iterator[str]:
+    with _browser_server(server_search_settings) as url:
+        yield url
 
 
 @asynccontextmanager
@@ -586,3 +608,480 @@ async def test_refresh_replaces_html_and_snapshot_and_recovers_from_failure(
 
         assert same_origin_requests == [f"{browser_base_url}/"] * 4
         assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_search_coalesces_ime_and_keeps_caret_keyboard_and_group(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    async with _browser_page(server_browser_url) as page:
+        await page.clock.install(time=0)
+        await page.clock.pause_at(1000)
+        await page.goto("/")
+        requests: list[str] = []
+        page.on(
+            "request",
+            lambda request: (
+                requests.append(request.url)
+                if request.url.startswith(server_browser_url)
+                else None
+            ),
+        )
+        search = page.locator("#_reader-search")
+        await search.focus()
+        await search.evaluate(
+            "element => { window.savedSearch = element; "
+            "for (const text of ['e', 'exa', 'exactly']) { "
+            "element.value = text; element.dispatchEvent(new InputEvent('input', "
+            "{bubbles: true})); } element.setSelectionRange(2, 4); }"
+        )
+        await page.clock.run_for(99)
+        assert requests == []
+        await page.clock.run_for(1)
+        await expect(page.locator(".entry")).to_have_count(2)
+        assert len(requests) == 1
+        assert await search.evaluate(
+            "element => element === window.savedSearch && "
+            "element.selectionStart === 2 && element.selectionEnd === 4"
+        )
+        await expect(search).to_be_focused()
+        assert "q=exactly" in page.url
+
+        requests.clear()
+        await search.evaluate(
+            "element => element.dispatchEvent(new CompositionEvent("
+            "'compositionstart', {bubbles: true}))"
+        )
+        await search.evaluate(
+            "element => { element.value = '\\u3131'; "
+            "element.dispatchEvent(new InputEvent('input', "
+            "{bubbles: true, isComposing: true})); }"
+        )
+        await search.press("Enter")
+        await page.clock.run_for(500)
+        assert requests == []
+        await search.evaluate(
+            "element => { element.value = '\\uadf8\\ub7fc'; "
+            "element.dispatchEvent(new CompositionEvent('compositionend', "
+            "{bubbles: true})); element.dispatchEvent(new InputEvent('input', "
+            "{bubbles: true})); }"
+        )
+        await page.clock.run_for(100)
+        await expect(page.locator(".entry").first).to_have_id("geureom")
+        assert len(requests) == 1
+
+        requests.clear()
+        await search.fill("exactly")
+        await search.press("Enter")
+        await expect(page.locator(".entry").first).to_have_id("maja")
+        await page.clock.run_for(200)
+        assert len(requests) == 1
+        reactions = page.locator('.chips .chip[data-group="reactions"]')
+        await reactions.click()
+        await expect(reactions).to_have_attribute("aria-current", "page")
+        await search.focus()
+        await search.press("Escape")
+        await expect(search).to_have_value("")
+        await expect(search).not_to_be_focused()
+        await expect(page.locator(".entry")).to_have_count(3)
+        await expect(reactions).to_have_attribute("aria-current", "page")
+        await page.locator("body").press("/")
+        await expect(search).to_be_focused()
+        await reactions.click()
+        await expect(page.locator(".entry")).to_have_count(18)
+        await search.fill("bekjae")
+        await page.get_by_role("button", name="Clear search", exact=True).click()
+        await expect(search).to_have_value("")
+        await page.clock.run_for(100)
+        await expect(page.locator(".entry")).to_have_count(18)
+        assert await search.evaluate("element => element === window.savedSearch")
+        assert (
+            await page.locator(
+                ".chip-count, .group-count, script[type='application/json']"
+            ).count()
+            == 0
+        )
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_failures_retain_content_and_refresh_updates_removed_groups(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    initial = await seed_initial_corpus(
+        database_resources.session_factory, seed_document
+    )
+    async with _browser_page(server_browser_url) as page:
+        await page.goto("/?q=exactly&group=reactions&limit=1")
+        search = page.locator("#_reader-search")
+        result = page.locator("#_reader-phrasebook-list")
+        previous_url = page.url
+        await page.context.set_offline(True)
+        await search.fill("bekjae")
+        await expect(page.get_by_role("alert")).to_contain_text("Request failed")
+        await expect(page.locator("#maja")).to_be_visible()
+        await expect(result).to_have_attribute("data-revision", str(initial.revision))
+        await expect(result).to_have_attribute("aria-busy", "false")
+        assert page.url == previous_url
+        await page.context.set_offline(False)
+        await page.get_by_role("link", name="Retry request").click()
+        await expect(result).to_have_attribute("data-query", "bekjae")
+        await expect(page.get_by_role("alert")).to_have_count(0)
+
+        async def unavailable(route: Route) -> None:
+            await route.fulfill(
+                status=502, content_type="text/plain", body="Gateway error"
+            )
+
+        await page.route(f"{server_browser_url}/?**", unavailable, times=1)
+        await page.get_by_role("button", name="Refresh words").click()
+        await expect(page.get_by_role("alert")).to_contain_text("Request failed")
+        await expect(result).to_have_attribute("data-query", "bekjae")
+        await expect(result).to_have_attribute("aria-busy", "false")
+        await page.get_by_role("link", name="Retry request").click()
+        await expect(page.get_by_role("alert")).to_have_count(0)
+
+        await search.fill("exactly")
+        await search.press("Enter")
+        await expect(page.locator("#maja")).to_be_visible()
+        changed = seed_document.model_copy(deep=True)
+        changed.groups = [group for group in changed.groups if group.id != "reactions"]
+        changed.entries = [
+            entry for entry in changed.entries if entry.group != "reactions"
+        ]
+        remaining_ids = {entry.id for entry in changed.entries}
+        for entry in changed.entries:
+            if entry.notes.related:
+                entry.notes.related = [
+                    value for value in entry.notes.related if value in remaining_ids
+                ]
+            if entry.notes.confusable:
+                entry.notes.confusable = [
+                    value for value in entry.notes.confusable if value in remaining_ids
+                ]
+        changed.groups.append(
+            changed.groups[0].model_copy(
+                update={"id": "new-group", "name": "New group"}
+            )
+        )
+        revision = await _publish_fixture(
+            database_resources,
+            CorpusDocument.model_validate(changed.model_dump(exclude_unset=True)),
+            "Remove selected group",
+        )
+        await page.evaluate("location.hash = 'geureonikka'")
+        await expect(page.get_by_role("alert")).to_contain_text("phrasebook changed")
+        await expect(page.locator("#maja")).to_be_visible()
+        await expect(search).to_have_value("exactly")
+        await expect(
+            page.locator('.chips .chip[aria-current="page"]')
+        ).to_have_attribute("data-group", "reactions")
+        await page.get_by_role("button", name="Refresh words").click()
+        await expect(result).to_have_attribute("data-revision", str(revision))
+        await expect(result).to_have_attribute("data-group", "")
+        await expect(search).to_have_value("exactly")
+        await expect(
+            page.locator('.chips .chip[data-group="reactions"]')
+        ).to_have_count(0)
+        await expect(
+            page.locator('.chips .chip[data-group="new-group"]')
+        ).to_be_visible()
+        await expect(page.locator("#geureonikka")).to_be_visible()
+        assert "refresh=" not in page.url and "revision=" not in page.url
+        assert "page=1" in page.url and "group=" not in page.url
+        await page.evaluate("location.hash = 'maja'")
+        await expect(page.get_by_role("alert")).to_contain_text("Phrase not found")
+        await expect(page.locator("#geureonikka")).to_be_visible()
+        await page.evaluate("location.hash = 'Bad'")
+        await expect(page.get_by_role("alert")).to_contain_text("Check this request")
+        await expect(page.locator("#geureonikka")).to_be_visible()
+        await expect(result).to_have_attribute("aria-busy", "false")
+
+
+def _large_reader_document(seed_document: CorpusDocument) -> CorpusDocument:
+    document = _collision_document(seed_document)
+    source = document.entries[-1]
+    for index in range(len(document.entries), 5000):
+        document.entries.append(
+            source.model_copy(
+                deep=True,
+                update={
+                    "id": f"scale-entry-{index}",
+                    "group": document.groups[index % len(document.groups)].id,
+                    "roman": f"scale spelling {index}",
+                    "heardAs": [f"alias {index}"],
+                    "gloss": f"scale phrase {index}",
+                    "usages": [
+                        Usage(
+                            label="spoken", example="Example", translation="A *phrase*"
+                        )
+                    ],
+                    "notes": Notes(related=["geureonikka"]),
+                },
+            )
+        )
+    document.entries[0].notes.related = [document.entries[-1].id]
+    document.entries[-1].group = "shared-id"
+    assert len(document.model_dump_json(exclude_unset=True).encode()) < 2 * 1024 * 1024
+    return CorpusDocument.model_validate(
+        document.model_dump(mode="json", exclude_unset=True)
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "motion"), [(1200, "no-preference"), (380, "reduce")]
+)
+async def test_server_5000_entry_target_links_hash_history_and_layout(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    width: int,
+    motion: Literal["reduce", "no-preference"],
+) -> None:
+    document = _large_reader_document(seed_document)
+    revision = await _publish_fixture(database_resources, document, "Large reader")
+    async with _browser_page(
+        server_browser_url, width=width, reduced_motion=motion
+    ) as page:
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        await page.goto("/?q=kulonikka&group=connectors&limit=1")
+        requests: list[str] = []
+        page.on(
+            "request",
+            lambda request: (
+                requests.append(request.url)
+                if request.url.startswith(server_browser_url)
+                else None
+            ),
+        )
+        await page.locator("#geureonikka a.entry-link").click()
+        target = page.locator("#scale-entry-4999")
+        await expect(target).to_be_focused()
+        assert requests == [
+            f"{server_browser_url}/entries/scale-entry-4999?revision={revision}"
+        ]
+        await expect(page.locator("#_reader-search")).to_have_value("")
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator('.chips [aria-current="page"]')).to_have_count(0)
+        await expect(target).to_have_class(re.compile(r"\bis-highlighted\b"))
+        await page.wait_for_function(
+            "() => document.querySelector('#scale-entry-4999')"
+            ".getBoundingClientRect().top "
+            ">= document.querySelector('.bar').getBoundingClientRect().bottom - 1"
+        )
+        for selector in (".entry-gloss", ".usages", ".notes"):
+            await expect(target.locator(selector)).to_be_visible()
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert (
+            await target.evaluate(
+                "element => getComputedStyle(element)"
+                ".getPropertyValue('--group-hue').trim()"
+            )
+            == "#f2b344"
+        )
+        if motion == "reduce":
+            assert (
+                await target.evaluate(
+                    "element => getComputedStyle(element).animationName"
+                )
+                == "none"
+            )
+            await page.context.set_offline(True)
+            await page.locator("#_reader-search").fill("unavailable")
+            await expect(page.get_by_role("alert")).to_be_visible()
+            await expect(target).not_to_have_class(re.compile(r"\bis-highlighted\b"))
+            await page.context.set_offline(False)
+        await page.go_back()
+        await expect(page.locator("#_reader-search")).to_have_value("kulonikka")
+        await expect(page.locator("#geureonikka")).to_be_visible()
+        await page.go_forward()
+        await expect(target).to_be_focused()
+        await page.goto("/#scale-entry-4999")
+        await expect(target).to_be_focused()
+        await page.evaluate("location.hash = 'phrasebook-snapshot'")
+        await expect(page.locator("#phrasebook-snapshot")).to_be_focused()
+        ids = await page.locator("[id]").evaluate_all(
+            "nodes => nodes.map(node => node.id)"
+        )
+        assert len(ids) == len(set(ids))
+        await page.goto("/entries/geureonikka#geureonikka")
+        await page.get_by_role("link", name="Browse all phrases").click()
+        await expect(page.locator("#_reader-search")).to_be_visible()
+        await page.locator("#_reader-search").fill("kulonikka")
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator("#geureonikka em").first).to_be_visible()
+        assert errors == []
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def _reader_action(page: Page, action: str) -> None:
+    match action:
+        case "search":
+            await page.locator("#_reader-search").fill("exactly")
+            await page.locator("#_reader-search").press("Enter")
+        case "refresh":
+            await page.locator("#_reader-search").fill("kulonikka")
+            await page.get_by_role("button", name="Refresh words").click()
+        case "page":
+            await page.get_by_role("link", name="Next page").click()
+        case "target":
+            await page.locator("#geureonikka a.entry-link").first.click()
+        case "missing":
+            await page.evaluate("location.hash = 'missing-phrase'")
+        case _:
+            pytest.fail(f"Unknown reader action {action}")
+
+
+_LATE_CANCELLED_RESPONSES = """
+window.readerLoads = [];
+const open = XMLHttpRequest.prototype.open;
+const abort = XMLHttpRequest.prototype.abort;
+const cancelled = new WeakSet();
+XMLHttpRequest.prototype.open = function(method, url, ...args) {
+  this.addEventListener('loadend', () => window.readerLoads.push(url));
+  return open.call(this, method, url, ...args);
+};
+// Notify cancellation while allowing the real HTTP reply to arrive afterward.
+XMLHttpRequest.prototype.abort = function() {
+  if (this.readyState > 0 && this.readyState < 4) {
+    if (!cancelled.has(this)) {
+      cancelled.add(this);
+      this.onabort?.(new ProgressEvent('abort'));
+    }
+  } else abort.call(this);
+};
+"""
+
+
+async def _hold_reader_responses(
+    page: Page, base_url: str
+) -> asyncio.Queue[asyncio.Event]:
+    arrived: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+    async def hold_response(route: Route) -> None:
+        if route.request.headers.get("hx-request") != "true":
+            await route.continue_()
+            return
+        response = await route.fetch()
+        release = asyncio.Event()
+        await arrived.put(release)
+        await release.wait()
+        await route.fulfill(response=response)
+
+    await page.route(f"{base_url}/**", hold_response)
+    return arrived
+
+
+@pytest.mark.parametrize(
+    ("older", "newer"),
+    [
+        ("search", "target"),
+        ("refresh", "search"),
+        ("page", "refresh"),
+        ("target", "page"),
+        ("page", "search"),
+        ("refresh", "target"),
+        ("missing", "search"),
+    ],
+)
+async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    older: str,
+    newer: str,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    async with _browser_page(server_browser_url) as page:
+        await page.add_init_script(_LATE_CANCELLED_RESPONSES)
+        await page.goto("/?group=connectors&limit=1")
+        arrived = await _hold_reader_responses(page, server_browser_url)
+        await _reader_action(page, older)
+        old_response = await asyncio.wait_for(arrived.get(), timeout=5)
+        await _reader_action(page, newer)
+        new_response = await asyncio.wait_for(arrived.get(), timeout=5)
+        new_response.set()
+        await page.wait_for_function("() => window.readerLoads.length === 1")
+        result = page.locator("#_reader-phrasebook-list")
+        await expect(result).to_have_attribute("aria-busy", "false")
+        accepted_html = await result.inner_html()
+        accepted_controls = await page.locator(".bar").inner_html()
+        accepted_url = page.url
+        old_response.set()
+        await page.wait_for_function("() => window.readerLoads.length === 2")
+        assert await result.inner_html() == accepted_html
+        assert await page.locator(".bar").inner_html() == accepted_controls
+        assert page.url == accepted_url
+        await expect(result).to_have_attribute("aria-busy", "false")
+        await expect(page.get_by_role("alert")).to_have_count(0)
+        if newer == "target":
+            await expect(page.locator("#geuraeseo")).to_be_focused()
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_input_invalidates_a_reply_before_debounce_or_composition_end(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    async with _browser_page(server_browser_url) as page:
+        await page.add_init_script(_LATE_CANCELLED_RESPONSES)
+        await page.clock.install(time=0)
+        await page.clock.pause_at(1000)
+        await page.goto("/?group=connectors&limit=1")
+        arrived = await _hold_reader_responses(page, server_browser_url)
+        search = page.locator("#_reader-search")
+        for is_composition in (False, True):
+            before = await page.locator("#_reader-phrasebook-list").inner_html()
+            await _reader_action(page, "search")
+            old_response = await asyncio.wait_for(arrived.get(), timeout=5)
+            if is_composition:
+                await search.evaluate(
+                    "element => element.dispatchEvent(new CompositionEvent("
+                    "'compositionstart', {bubbles: true}))"
+                )
+                await search.evaluate("element => { element.value = '\\u3131'; }")
+            else:
+                await search.fill("latest text")
+            old_response.set()
+            await page.wait_for_function(
+                "count => window.readerLoads.length === count",
+                arg=2 if is_composition else 1,
+            )
+            assert await page.locator("#_reader-phrasebook-list").inner_html() == before
+            await expect(search).to_have_value(
+                "\u3131" if is_composition else "latest text"
+            )
+            assert arrived.empty()
+        await search.evaluate(
+            "element => element.dispatchEvent(new CompositionEvent("
+            "'compositionend', {bubbles: true}))"
+        )
+        await page.clock.run_for(100)
+        final_response = await asyncio.wait_for(arrived.get(), timeout=5)
+        final_response.set()
+        await page.wait_for_function("() => window.readerLoads.length === 3")
+        await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
+            "aria-busy", "false"
+        )
+
+
+async def test_server_error_stays_visible_after_scrolling_a_loaded_page(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    async with _browser_page(server_browser_url, width=380) as page:
+        await page.goto("/")
+        await page.locator(".entry").last.scroll_into_view_if_needed()
+        await page.context.set_offline(True)
+        await page.get_by_role("button", name="Refresh words").click()
+        await expect(page.get_by_role("alert")).to_be_in_viewport()
+        await expect(page.locator(".entry")).to_have_count(18)
+        await expect(page.get_by_role("link", name="Retry request")).to_be_visible()

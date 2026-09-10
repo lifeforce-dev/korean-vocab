@@ -12,34 +12,35 @@ Context:
 - Remaining entry_list.html context variables for the initial result page.
 Rendered by GET / for full bounded navigation.
 #}
-<div id="_reader-phrasebook" class="phrasebook" data-revision="{{ revision }}" data-reader-target="#_reader-phrasebook-list">
+{% from "components/reader_controls.html" import request_attributes, group_links %}
+<div id="_reader-phrasebook" class="phrasebook" data-revision="{{ revision }}" data-reader-url="{{ url_for('reader').path }}" data-entry-url="{{ url_for('reader_entry', entry_id='_id_').path }}">
   <header class="bar">
     <div class="bar-inner">
       <div class="reader-forms">
-        <form class="search-form" method="get" action="{{ url_for('reader').path }}">
+        <form class="search-form" method="get" action="{{ url_for('reader').path }}" {{ request_attributes(url_for('reader').path) }} hx-trigger="submit, reader-search">
           <label class="search-label" for="_reader-search">Search phrases</label>
           <div class="bar-controls">
-            <input id="_reader-search" class="search" type="search" name="q" value="{{ q }}" placeholder="Search by sound, Hangul, or meaning" autocomplete="off">
-            {% if selected_group %}<input type="hidden" name="group" value="{{ selected_group }}">{% endif %}
+            <input id="_reader-search" class="search" type="search" name="q" value="{{ q }}" placeholder="Search by sound, Hangul, or meaning" autocomplete="off" aria-describedby="_reader-refresh-status _reader-notifications">
+            <input type="hidden" name="group" value="{{ selected_group or '' }}">
             <input type="hidden" name="page" value="1">
             <input type="hidden" name="limit" value="{{ limit }}">
             <button class="search-button" type="submit">Search</button>
+            <button class="search-button" type="button" data-reader-clear>Clear search</button>
           </div>
         </form>
-        <form class="refresh-form" method="get" action="{{ url_for('reader').path }}">
+        <form class="refresh-form" method="get" action="{{ url_for('reader').path }}" {{ request_attributes(url_for('reader').path) }}>
           <input type="hidden" name="q" value="{{ q }}">
-          {% if selected_group %}<input type="hidden" name="group" value="{{ selected_group }}">{% endif %}
+          <input type="hidden" name="group" value="{{ selected_group or '' }}">
           <input type="hidden" name="page" value="1">
           <input type="hidden" name="limit" value="{{ limit }}">
+          <input type="hidden" name="refresh" value="true">
           <button class="refresh-button" type="submit">Refresh words</button>
         </form>
       </div>
       <nav id="_reader-chips" class="chips" aria-label="Filter by group">
-        {% for group in groups %}
-          <a class="chip" href="{{ group_urls[group.id] }}" data-group="{{ group.id }}"{% if group.id == selected_group %} aria-current="page"{% endif %}>{{ group.name }}</a>
-        {% endfor %}
+        {{ group_links(groups, group_urls, selected_group) }}
       </nav>
-      <p id="_reader-refresh-status" class="refresh-status" role="status" aria-live="polite"></p>
+      <p id="_reader-refresh-status" class="refresh-status" role="status" aria-live="polite"><span id="_reader-pending" class="htmx-indicator">Loading phrases...</span></p>
     </div>
   </header>
   {% include "partials/entry_list.html" %}

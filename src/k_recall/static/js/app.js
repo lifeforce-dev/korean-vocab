@@ -1,260 +1,327 @@
-import { normalize, rankEntries } from "./search.js";
+const resultSelector = "#_reader-phrasebook-list";
+const sourceIntents = new WeakMap();
+const requestIntents = new WeakMap();
+let generation = 0;
+let typingTimer;
+let highlightTimer;
+let isComposing = false;
+let lastAddress = window.location.href;
 
-const state = {
-  groupId: null,
-  query: "",
-};
+const results = () => document.querySelector(resultSelector);
+const search = () => document.querySelector("#_reader-search");
+const controls = () => document.querySelector("#_reader-phrasebook");
+const notifications = () => document.querySelector("#_reader-notifications");
 
-let currentView = null;
-const highlightTimers = new Map();
-
-function requireElement(root, selector) {
-  const element = root.querySelector(selector);
-  if (!(element instanceof HTMLElement)) {
-    throw new Error(`Phrasebook is missing ${selector}`);
-  }
-  return element;
+function setPending(isPending) {
+  results()?.setAttribute("aria-busy", String(isPending));
+  document.querySelector("#_reader-pending")?.classList.toggle("is-pending", isPending);
 }
 
-function readSnapshot(root) {
-  const script = requireElement(root, "#_reader-phrasebook-snapshot");
-  const snapshot = JSON.parse(script.textContent ?? "");
-  if (!Array.isArray(snapshot.groups) || !Array.isArray(snapshot.entries)) {
-    throw new Error("Phrasebook snapshot has an invalid shape");
-  }
-  return snapshot;
+function beginIntent(historyMode = "push") {
+  // Invalidate replies when intent changes, including before the typing delay.
+  const intent = { generation: ++generation, historyMode, url: null };
+  window.clearTimeout(typingTimer);
+  window.clearTimeout(highlightTimer);
+  results()?.querySelectorAll(".is-highlighted").forEach((entry) => entry.classList.remove("is-highlighted"));
+  window.htmx.trigger(document.body, "htmx:abort");
+  notifications()?.replaceChildren();
+  setPending(true);
+  measureBar();
+  return intent;
 }
 
-function buildView(root) {
-  const snapshot = readSnapshot(root);
-  const articleById = new Map(
-    [...root.querySelectorAll("article[data-entry-id]")].map((article) => [
-      article.dataset.entryId,
-      article,
-    ]),
-  );
-  const sectionByGroup = new Map(
-    [...root.querySelectorAll("section[data-group]")].map((section) => [
-      section.dataset.group,
-      section,
-    ]),
-  );
-  for (const entry of snapshot.entries) {
-    if (!articleById.has(entry.id)) {
-      throw new Error(`Phrasebook is missing article ${entry.id}`);
-    }
-  }
-  for (const group of snapshot.groups) {
-    if (!sectionByGroup.has(group.id)) {
-      throw new Error(`Phrasebook is missing group ${group.id}`);
-    }
-  }
-  return {
-    articleById,
-    list: requireElement(root, "#_reader-phrasebook-list"),
-    root,
-    search: requireElement(root, "#_reader-search"),
-    sectionByGroup,
-    snapshot,
-  };
+function currentIntent(event) {
+  const intent = requestIntents.get(event.detail.xhr);
+  return intent?.generation === generation ? intent : null;
 }
 
-function updateChipCounts(view) {
-  const counts = new Map(view.snapshot.groups.map((group) => [group.id, 0]));
-  for (const { entry } of rankEntries(
-    state.query,
-    view.snapshot.entries,
-    view.snapshot.groups,
-    null,
-  )) {
-    counts.set(entry.group, (counts.get(entry.group) ?? 0) + 1);
-  }
-  for (const chip of view.root.querySelectorAll(".chip[data-group]")) {
-    chip.setAttribute("aria-pressed", String(chip.dataset.group === state.groupId));
-    const count = requireElement(chip, ".chip-count");
-    count.textContent = String(counts.get(chip.dataset.group) ?? 0);
-  }
-}
-
-function renderGrouped(view, matches) {
-  const matchIds = new Set(matches.map(({ entry }) => entry.id));
-  const visibleSections = [];
-  for (const group of view.snapshot.groups) {
-    const section = view.sectionByGroup.get(group.id);
-    const groupEntries = view.snapshot.entries.filter(
-      (entry) => entry.group === group.id && matchIds.has(entry.id),
-    );
-    if (groupEntries.length === 0 || !(section instanceof HTMLElement)) {
-      continue;
-    }
-    for (const entry of groupEntries) {
-      section.append(view.articleById.get(entry.id));
-    }
-    requireElement(section, ".group-count").textContent = String(groupEntries.length);
-    visibleSections.push(section);
-  }
-  view.list.replaceChildren(...visibleSections);
-}
-
-function renderRanked(view, matches) {
-  if (matches.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "empty";
-    empty.textContent = `No match for '${state.query}'. Try a different spelling of how it sounded.`;
-    view.list.replaceChildren(empty);
-    return;
-  }
-  const results = document.createElement("ol");
-  results.className = "results";
-  for (const { entry } of matches) {
-    const item = document.createElement("li");
-    item.className = "result-item";
-    item.append(view.articleById.get(entry.id));
-    results.append(item);
-  }
-  view.list.replaceChildren(results);
-}
-
-function render() {
-  if (currentView === null) {
-    return;
-  }
-  currentView.search.value = state.query;
-  updateChipCounts(currentView);
-  const matches = rankEntries(
-    state.query,
-    currentView.snapshot.entries,
-    currentView.snapshot.groups,
-    state.groupId,
-  );
-  if (normalize(state.query) === "") {
-    renderGrouped(currentView, matches);
-  } else {
-    renderRanked(currentView, matches);
-  }
+function showFailure(intent) {
+  const alert = document.createElement("div");
+  alert.className = "reader-error";
+  alert.setAttribute("role", "alert");
+  const message = document.createElement("p");
+  message.textContent = "Request failed. The current phrases are still available. Retry or refresh words.";
+  const retry = document.createElement("a");
+  retry.href = intent.url;
+  retry.dataset.readerRetry = "";
+  retry.textContent = "Retry request";
+  alert.append(message, retry);
+  notifications().replaceChildren(alert);
+  setPending(false);
   measureBar();
 }
 
 function measureBar() {
   const bar = document.querySelector(".bar");
-  if (bar instanceof HTMLElement) {
-    document.documentElement.style.setProperty("--bar-height", `${bar.offsetHeight}px`);
-  }
+  document.documentElement.style.setProperty("--bar-height", `${bar?.offsetHeight ?? 0}px`);
 }
 
-function prefersReducedMotion() {
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
-
-function scrollToEntry(entryId) {
-  const entry = currentView?.articleById.get(entryId);
-  if (!(entry instanceof HTMLElement) || !entry.isConnected) {
-    return;
-  }
+function focusEntry(entryId, intentGeneration) {
+  const entry = document.getElementById(entryId);
+  if (!entry?.matches("article[data-entry-id]") || !results()?.contains(entry)) return;
+  measureBar();
+  entry.tabIndex = -1;
+  entry.focus({ preventScroll: true });
   entry.scrollIntoView({
-    behavior: prefersReducedMotion() ? "auto" : "smooth",
+    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
     block: "start",
   });
-  entry.classList.remove("is-highlighted");
-  window.requestAnimationFrame(() => entry.classList.add("is-highlighted"));
-  const previousTimer = highlightTimers.get(entryId);
-  if (previousTimer !== undefined) {
-    window.clearTimeout(previousTimer);
-  }
-  highlightTimers.set(entryId, window.setTimeout(() => {
-    entry.classList.remove("is-highlighted");
-    highlightTimers.delete(entryId);
-  }, 2000));
+  entry.classList.add("is-highlighted");
+  highlightTimer = window.setTimeout(() => {
+    if (generation === intentGeneration) entry.classList.remove("is-highlighted");
+  }, 2000);
 }
 
-function initializePhrasebook(shouldFollowHash) {
-  const root = document.querySelector("#_reader-phrasebook");
-  if (!(root instanceof HTMLElement)) {
-    throw new Error("Phrasebook root is missing");
+function requestUrl(url, historyMode = "push") {
+  const intent = beginIntent(historyMode);
+  window.htmx.ajax("GET", url, {
+    source: document.body,
+    target: resultSelector,
+    swap: "outerHTML swap:0 settle:0",
+    event: new CustomEvent("reader-navigation", { detail: { readerIntent: intent } }),
+  }).catch(() => {});
+}
+
+function scheduleSearch() {
+  const intent = beginIntent("replace");
+  typingTimer = window.setTimeout(() => {
+    if (intent.generation === generation) {
+      window.htmx.trigger(search().form, "reader-search", { readerIntent: intent });
+    }
+  }, 100);
+}
+
+function clearSearch() {
+  search().value = "";
+  window.htmx.trigger(search().form, "reader-search");
+}
+
+function updateControls(root) {
+  const shell = controls();
+  if (!shell) return;
+  const isTarget = Boolean(root.dataset.targetId);
+  const query = isTarget ? "" : root.dataset.query;
+  const group = isTarget ? "" : root.dataset.group;
+  const limit = root.dataset.limit ?? shell.querySelector('[name="limit"]').value;
+  shell.dataset.revision = root.dataset.revision;
+  // The input node stays mounted, so equal text retains its selection and caret.
+  if (search().value !== query) search().value = query;
+  for (const input of shell.querySelectorAll('input[type="hidden"]')) {
+    if (input.name === "q") input.value = query;
+    if (input.name === "group") input.value = group;
+    if (input.name === "limit") input.value = limit;
   }
-  currentView = buildView(root);
-  const groupIds = new Set(currentView.snapshot.groups.map((group) => group.id));
-  if (state.groupId !== null && !groupIds.has(state.groupId)) {
-    state.groupId = null;
+  const chips = document.querySelector("#_reader-chips");
+  const focusedGroup = chips.contains(document.activeElement) ? document.activeElement.dataset.group : null;
+  const metadata = root.querySelector("template[data-reader-groups]");
+  if (metadata) chips.replaceChildren(metadata.content.cloneNode(true));
+  for (const chip of chips.querySelectorAll("a[data-group]")) {
+    const url = new URL(shell.dataset.readerUrl, window.location.origin);
+    url.searchParams.set("page", "1");
+    url.searchParams.set("limit", limit);
+    if (query) url.searchParams.set("q", query);
+    if (chip.dataset.group !== group) url.searchParams.set("group", chip.dataset.group);
+    chip.href = url.pathname + url.search;
+    chip.setAttribute("hx-get", chip.getAttribute("href"));
+    if (chip.dataset.group === group) chip.setAttribute("aria-current", "page");
+    else chip.removeAttribute("aria-current");
   }
-  render();
-  if (shouldFollowHash && window.location.hash.length > 1) {
-    scrollToEntry(decodeURIComponent(window.location.hash.slice(1)));
+  window.htmx.process(chips);
+  if (focusedGroup) {
+    [...chips.children].find((chip) => chip.dataset.group === focusedGroup)?.focus({ preventScroll: true });
+  }
+  measureBar();
+}
+
+function recordAddress(intent, root) {
+  const url = new URL(intent.url);
+  url.search = "";
+  if (root.dataset.targetId) {
+    url.hash = root.dataset.targetId;
+  } else {
+    url.hash = "";
+    for (const [parameter, value] of Object.entries({
+      q: root.dataset.query,
+      group: root.dataset.group,
+      page: root.dataset.page,
+      limit: root.dataset.limit,
+    })) {
+      if (value) url.searchParams.set(parameter, value);
+    }
+  }
+  const method = intent.historyMode === "push" ? "pushState" : "replaceState";
+  window.history[method]({ reader: true }, "", url.pathname + url.search + url.hash);
+  lastAddress = window.location.href;
+}
+
+function followAddress() {
+  if (!results()) return;
+  const url = new URL(window.location.href);
+  if (url.hash.length > 1) {
+    const entryUrl = (controls() ?? results()).dataset.entryUrl;
+    let entryId;
+    try {
+      entryId = decodeURIComponent(url.hash.slice(1));
+    } catch {
+      entryId = url.hash.slice(1);
+    }
+    const target = new URL(entryUrl.replace("_id_", encodeURIComponent(entryId)), url.origin);
+    target.searchParams.set("revision", results().dataset.revision);
+    target.hash = url.hash;
+    requestUrl(target.href, "replace");
+  } else {
+    url.searchParams.delete("revision");
+    requestUrl(url.href, "replace");
   }
 }
 
-function isEditableTarget(target) {
-  return target instanceof HTMLElement
-    && (target.matches("input, textarea") || target.isContentEditable);
+document.addEventListener("htmx:confirm", (event) => {
+  if (event.detail.target?.id !== "_reader-phrasebook-list") return;
+  const source = event.detail.elt;
+  if (isComposing && source === search()?.form) {
+    event.preventDefault();
+    return;
+  }
+  const preset = event.detail.triggeringEvent?.detail?.readerIntent;
+  const intent = preset ?? beginIntent(source === search()?.form ? "replace" : "push");
+  if (intent.generation !== generation) event.preventDefault();
+  else sourceIntents.set(source, intent);
+});
+
+document.addEventListener("htmx:configRequest", (event) => {
+  const config = event.detail;
+  const intent = sourceIntents.get(config.elt);
+  if (!intent) return;
+  const url = new URL(config.path, window.location.href);
+  if (config.elt.matches(".search-form, .refresh-form, .chip")) {
+    url.searchParams.set("q", search().value);
+    url.searchParams.set("page", "1");
+    url.searchParams.delete("revision");
+    if (!config.elt.matches(".chip")) {
+      url.searchParams.set("group", results().dataset.group ?? "");
+      url.searchParams.set("limit", controls().querySelector('[name="limit"]').value);
+    }
+    if (config.elt.matches(".refresh-form")) url.searchParams.set("refresh", "true");
+  }
+  intent.url = url.href;
+  // HTMX's anchor scroll runs after swapping; entry focus owns the only scroll.
+  url.hash = "";
+  config.path = url.pathname + url.search;
+  config.parameters = {};
+});
+
+document.addEventListener("htmx:beforeRequest", (event) => {
+  const intent = sourceIntents.get(event.detail.elt);
+  if (intent) requestIntents.set(event.detail.xhr, intent);
+});
+
+for (const eventName of ["htmx:beforeOnLoad", "htmx:beforeSwap"]) {
+  document.addEventListener(eventName, (event) => {
+    if (!requestIntents.has(event.detail.xhr)) return;
+    if (!currentIntent(event)) {
+      event.preventDefault();
+      return;
+    }
+    if (eventName === "htmx:beforeSwap" && event.detail.isError) {
+      const response = new DOMParser().parseFromString(event.detail.serverResponse, "text/html");
+      if (!response.getElementById("_reader-error")) {
+        event.preventDefault();
+        showFailure(currentIntent(event));
+        return;
+      }
+      event.detail.shouldSwap = true;
+      event.detail.target = notifications();
+      event.detail.swapOverride = "innerHTML swap:0 settle:0";
+    }
+  });
 }
 
-function showRefreshFailure() {
-  const status = document.querySelector("#_reader-refresh-status");
-  if (status instanceof HTMLElement) {
-    status.textContent = "Refresh failed. The current words are still available.";
+document.addEventListener("htmx:afterSwap", (event) => {
+  const intent = currentIntent(event);
+  if (!intent) return;
+  if (event.detail.failed) {
+    measureBar();
+    return;
   }
+  if (event.target.id !== "_reader-phrasebook-list") return;
+  const root = results();
+  updateControls(root);
+  recordAddress(intent, root);
+  if (root.dataset.targetId) focusEntry(root.dataset.targetId, intent.generation);
+});
+
+document.addEventListener("htmx:afterRequest", (event) => {
+  if (currentIntent(event)) setPending(false);
+});
+
+for (const eventName of ["htmx:sendError", "htmx:timeout"]) {
+  document.addEventListener(eventName, (event) => {
+    const intent = currentIntent(event);
+    if (!intent) return;
+    showFailure(intent);
+  });
 }
 
 document.addEventListener("input", (event) => {
-  if (event.target instanceof HTMLInputElement && event.target.id === "_reader-search") {
-    state.query = event.target.value;
-    render();
-  }
+  if (event.target !== search()) return;
+  if (isComposing || event.isComposing) return;
+  scheduleSearch();
 });
-
+document.addEventListener("compositionstart", (event) => {
+  if (event.target !== search()) return;
+  isComposing = true;
+  beginIntent("replace");
+});
+document.addEventListener("compositionend", (event) => {
+  if (event.target !== search()) return;
+  isComposing = false;
+  scheduleSearch();
+});
 document.addEventListener("click", (event) => {
-  if (!(event.target instanceof Element) || currentView === null) {
-    return;
-  }
-  const chip = event.target.closest(".chip[data-group]");
-  if (chip instanceof HTMLButtonElement && currentView.root.contains(chip)) {
-    state.groupId = state.groupId === chip.dataset.group ? null : chip.dataset.group;
-    render();
-    return;
-  }
-  const link = event.target.closest("a.entry-link");
-  if (!(link instanceof HTMLAnchorElement) || !currentView.root.contains(link)) {
-    return;
-  }
-  event.preventDefault();
-  state.query = "";
-  state.groupId = null;
-  render();
-  scrollToEntry(decodeURIComponent(link.hash.slice(1)));
-});
-
-document.addEventListener("keydown", (event) => {
-  if (event.key === "/" && !isEditableTarget(event.target)) {
+  if (!(event.target instanceof Element) || !results()) return;
+  if (event.target.closest("[data-reader-clear]")) clearSearch();
+  const retry = event.target.closest("[data-reader-retry]");
+  if (retry && notifications().contains(retry) && !event.ctrlKey && !event.metaKey && event.button === 0) {
     event.preventDefault();
-    currentView?.search.focus();
-    return;
+    requestUrl(retry.href);
   }
-  if (event.key === "Escape" && event.target === currentView?.search) {
-    state.query = "";
-    render();
-    currentView.search.blur();
+});
+document.addEventListener("keydown", (event) => {
+  if (!search()) return;
+  const isEditable = event.target instanceof HTMLElement
+    && (event.target.matches("input, textarea, select") || event.target.isContentEditable);
+  if (event.key === "/" && !isEditable && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    search().focus();
+  }
+  if (event.target === search() && !isComposing && !event.isComposing && event.key === "Escape") {
+    event.preventDefault();
+    clearSearch();
+    search().blur();
   }
 });
 
-document.addEventListener("animationend", (event) => {
-  if (event.target instanceof HTMLElement && event.target.matches(".entry")) {
-    event.target.classList.remove("is-highlighted");
-  }
-});
-
-document.addEventListener("htmx:afterSwap", (event) => {
-  if (event.target instanceof HTMLElement && event.target.id === "_reader-phrasebook") {
-    initializePhrasebook(false);
-    currentView?.root.querySelector(".refresh-button")?.focus({ preventScroll: true });
-  }
-});
-
-document.addEventListener("htmx:responseError", showRefreshFailure);
-document.addEventListener("htmx:sendError", showRefreshFailure);
+for (const eventName of ["popstate", "hashchange"]) {
+  window.addEventListener(eventName, () => {
+    if (lastAddress === window.location.href) return;
+    lastAddress = window.location.href;
+    followAddress();
+  });
+}
 window.addEventListener("resize", measureBar);
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", () => initializePhrasebook(true), { once: true });
-} else {
-  initializePhrasebook(true);
+function initialize() {
+  controls()?.querySelector(".bar-inner").append(notifications());
+  measureBar();
+  if (!results()) return;
+  window.history.replaceState({ reader: true }, "", window.location.href);
+  if (window.location.hash.length > 1) {
+    if (results().dataset.targetId === window.location.hash.slice(1)) {
+      focusEntry(results().dataset.targetId, generation);
+    } else followAddress();
+  }
 }
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initialize, { once: true });
+} else initialize();

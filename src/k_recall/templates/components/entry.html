@@ -1,3 +1,4 @@
+{% from "components/reader_controls.html" import request_attributes %}
 {% macro render_emphasis(text, emphasis_segments) -%}
   {%- for segment, is_emphasized in emphasis_segments(text) -%}
     {%- if is_emphasized -%}<em>{{ segment }}</em>{%- else -%}{{ segment }}{%- endif -%}
@@ -9,7 +10,7 @@
     {%- set target = reference_labels.get(reference_id) -%}
     {%- if target -%}
       {%- set target_url = reference_urls.get(reference_id) if reference_urls else none -%}
-      <a class="entry-link" href="{{ target_url if target_url else '#' ~ target.id }}" lang="ko" title="{{ target.roman }}">{{ target.hangul }}</a>
+      <a class="entry-link" href="{{ target_url if target_url else '#' ~ target.id }}"{% if target_url %} {{ request_attributes(target_url) }}{% endif %} lang="ko" title="{{ target.roman }}">{{ target.hangul }}</a>
     {%- else -%}
       {{ reference_id }}
     {%- endif -%}
