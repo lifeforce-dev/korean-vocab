@@ -1,6 +1,6 @@
 """Derive immutable relational rows within the caller's revision transaction."""
 
-from sqlalchemy import insert
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from k_recall.models import (
@@ -14,19 +14,104 @@ from k_recall.models import (
 from k_recall.schemas import CorpusDocument, Entry
 from k_recall.search import normalize, utf16_length
 
-__all__ = ["MATERIALIZATION_FORMAT_VERSION", "materialize_revision"]
+__all__ = [
+    "MATERIALIZATION_FORMAT_VERSION",
+    "MaterializationError",
+    "materialize_revision",
+    "verify_revision_materialization",
+]
 
 MATERIALIZATION_FORMAT_VERSION = 1
+
+
+class MaterializationError(RuntimeError):
+    """Reject incomplete or incompatible derived rows without repairing them."""
+
+
+async def _derived_counts(session: AsyncSession, revision_id: int) -> dict[str, int]:
+    statement = select(
+        *(
+            select(func.count())
+            .select_from(model)
+            .where(model.revision_id == revision_id)
+            .scalar_subquery()
+            .label(kind)
+            for kind, model in (
+                ("group", RevisionGroup),
+                ("entry", RevisionEntry),
+                ("alias", RevisionAlias),
+                ("usage", RevisionUsage),
+                ("reference", RevisionReference),
+            )
+        )
+    )
+    return dict((await session.execute(statement)).mappings().one())
+
+
+async def verify_revision_materialization(
+    session: AsyncSession, revision_id: int, corpus: CorpusDocument
+) -> bool:
+    """Verify format and source, recorded, and actual counts without writing.
+
+    Returns:
+        False only when neither completion nor derived rows exist.
+
+    Raises:
+        MaterializationError: Existing rows require an explicit migration or repair.
+    """
+    completion = await session.get(RevisionMaterialization, revision_id)
+    actual = await _derived_counts(session, revision_id)
+    if completion is None:
+        if any(actual.values()):
+            raise MaterializationError(
+                "partial derived rows exist without completion; "
+                "inspect the revision and plan an explicit repair"
+            )
+        return False
+    if completion.format_version != MATERIALIZATION_FORMAT_VERSION:
+        raise MaterializationError(
+            f"materialization format {completion.format_version} is unsupported; "
+            f"expected {MATERIALIZATION_FORMAT_VERSION}; use a compatible build "
+            "or an explicit migration plan"
+        )
+    expected = {
+        "group": len(corpus.groups),
+        "entry": len(corpus.entries),
+        "alias": sum(len(entry.heardAs) for entry in corpus.entries),
+        "usage": sum(len(entry.usages) for entry in corpus.entries),
+        "reference": sum(
+            len(entry.notes.related or []) + len(entry.notes.confusable or [])
+            for entry in corpus.entries
+        ),
+    }
+    recorded = {
+        "group": completion.group_count,
+        "entry": completion.entry_count,
+        "alias": completion.alias_count,
+        "usage": completion.usage_count,
+        "reference": completion.reference_count,
+    }
+    for kind, count in expected.items():
+        if recorded[kind] != count or actual[kind] != count:
+            raise MaterializationError(
+                f"{kind} count mismatch: source={count}, "
+                f"completion={recorded[kind]}, actual={actual[kind]}; "
+                "inspect the revision and plan an explicit repair"
+            )
+    return True
 
 
 async def materialize_revision(
     session: AsyncSession, revision_id: int, corpus: CorpusDocument
 ) -> None:
-    """Insert derived rows for a validated corpus and an already flushed revision.
-
-    The caller owns rollback and commit. Existing rows fail through constraints;
-    this operation neither repairs partial rows nor advances the published head.
-    """
+    """Stage derived rows inside the caller's revision transaction."""
+    if await session.get(RevisionMaterialization, revision_id) is not None:
+        raise MaterializationError("completion already exists; verify this revision")
+    if any((await _derived_counts(session, revision_id)).values()):
+        raise MaterializationError(
+            "partial derived rows exist without completion; "
+            "inspect the revision and plan an explicit repair"
+        )
     groups = [
         {
             "revision_id": revision_id,

@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from k_recall.database import DatabaseResources
-from k_recall.materialization import materialize_revision
+from k_recall.materialization import MaterializationError, materialize_revision
 from k_recall.models import (
     Base,
     ContentRevision,
@@ -187,7 +187,7 @@ async def test_existing_rows_fail_without_repair_or_new_completion(
             )
     async with database_resources.session() as observer:
         before = await read_materialized_rows(observer)
-    with pytest.raises(IntegrityError):
+    with pytest.raises(MaterializationError):
         async with database_resources.session() as session, session.begin():
             await materialize_revision(session, revision.id, corpus)
     async with database_resources.session() as observer:

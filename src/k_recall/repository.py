@@ -1,6 +1,6 @@
 """SQLAlchemy queries for corpus revision storage."""
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from k_recall.models import ContentRevision, PublishedState
@@ -8,11 +8,15 @@ from k_recall.models import ContentRevision, PublishedState
 __all__ = [
     "EXPECTED_ALEMBIC_REVISION",
     "add_revision",
+    "get_max_revision_id",
+    "get_next_revision_id",
     "get_published_revision",
+    "get_published_revision_id",
     "get_revision",
     "is_schema_current",
     "list_revisions",
     "lock_published_state",
+    "lock_revision",
 ]
 
 EXPECTED_ALEMBIC_REVISION = "0002"
@@ -49,6 +53,41 @@ async def get_revision(
 ) -> ContentRevision | None:
     """Read one historical revision without changing it."""
     return await session.get(ContentRevision, revision_id)
+
+
+async def get_max_revision_id(session: AsyncSession) -> int:
+    """Capture a finite boundary without loading historical JSON."""
+    return await session.scalar(select(func.max(ContentRevision.id))) or 0
+
+
+async def get_next_revision_id(
+    session: AsyncSession, *, after_id: int, through_id: int
+) -> int | None:
+    """Read the next committed ID in ascending order through a fixed boundary."""
+    return await session.scalar(
+        select(ContentRevision.id)
+        .where(ContentRevision.id > after_id, ContentRevision.id <= through_id)
+        .order_by(ContentRevision.id)
+        .limit(1)
+    )
+
+
+async def lock_revision(
+    session: AsyncSession, revision_id: int
+) -> ContentRevision | None:
+    """Serialize historical materialization on its source revision."""
+    return await session.scalar(
+        select(ContentRevision)
+        .where(ContentRevision.id == revision_id)
+        .with_for_update()
+    )
+
+
+async def get_published_revision_id(session: AsyncSession) -> int | None:
+    """Read the current head ID without locking it or loading its corpus."""
+    return await session.scalar(
+        select(PublishedState.revision_id).where(PublishedState.id == 1)
+    )
 
 
 async def list_revisions(
