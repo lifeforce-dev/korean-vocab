@@ -5,19 +5,33 @@ import math
 import platform
 import socket
 import sys
-from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
-from contextlib import aclosing, contextmanager
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Mapping,
+    Sequence,
+)
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from os import cpu_count
+from os import cpu_count, kill
 from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter_ns, thread_time_ns
-from typing import Any, cast
+from typing import Any, Literal, Protocol, cast
 from unittest.mock import patch
 
 import uvicorn
 from fastapi import FastAPI
+from playwright.async_api import (
+    Browser,
+    BrowserContext,
+    Page,
+    Playwright,
+    async_playwright,
+)
 from sqlalchemy import event
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,11 +48,15 @@ from tests.search_resource_support import FETCHED_RESOURCES, selected_search_res
 __all__ = [
     "ARTIFACT_ROOT",
     "Measurement",
+    "OwnedBrowserPage",
     "distribution",
     "elapsed_ms",
     "environment_record",
     "instrumented_http_server",
+    "owned_browser_page",
     "owned_http_server",
+    "refresh_browser_process_ids",
+    "wait_for_process_exit",
     "write_artifact",
 ]
 
@@ -54,6 +72,27 @@ class Measurement:
     status: int | None
     response_bytes: int
     error: str | None = None
+
+
+@dataclass(slots=True)
+class OwnedBrowserPage:
+    """Retain browser resources and their cleanup evidence."""
+
+    playwright: Playwright
+    browser: Browser
+    context: BrowserContext
+    page: Page
+    browser_process_id: int
+    process_ids: tuple[int, ...]
+    page_closed: bool = False
+    context_closed: bool = False
+    browser_closed: bool = False
+    playwright_stopped: bool = False
+    cleanup_errors: tuple[str, ...] = ()
+
+
+class _CdpSession(Protocol):
+    def send(self, method: str) -> Awaitable[dict[str, object]]: ...
 
 
 def distribution(samples: Sequence[Measurement]) -> dict[str, object]:
@@ -319,6 +358,131 @@ def owned_http_server(application: FastAPI) -> Generator[str]:
                 raise RuntimeError(
                     f"owned Uvicorn listener on port {port} remains open"
                 )
+
+
+@asynccontextmanager
+async def owned_browser_page(
+    base_url: str,
+    *,
+    width: int = 1200,
+    reduced_motion: Literal["reduce", "no-preference"] = "no-preference",
+    raise_after_context_close: bool = False,
+) -> AsyncGenerator[OwnedBrowserPage]:
+    """Open one Chrome page and attempt every cleanup step on exit."""
+    playwright = await async_playwright().start()
+    browser: Browser | None = None
+    context: BrowserContext | None = None
+    page: Page | None = None
+    lifetime: OwnedBrowserPage | None = None
+    try:
+        browser = await playwright.chromium.launch(channel="chrome")
+        context = await browser.new_context(
+            base_url=base_url,
+            viewport={"width": width, "height": 900},
+            reduced_motion=reduced_motion,
+        )
+        page = await context.new_page()
+        browser_process_id, process_ids = await _browser_process_ids(browser)
+        lifetime = OwnedBrowserPage(
+            playwright=playwright,
+            browser=browser,
+            context=context,
+            page=page,
+            browser_process_id=browser_process_id,
+            process_ids=process_ids,
+        )
+        yield lifetime
+    finally:
+        active_error = sys.exception()
+        cleanup_errors: list[str] = []
+        if context is not None:
+            try:
+                await context.close()
+                if lifetime is not None:
+                    lifetime.context_closed = True
+                    lifetime.page_closed = page is not None and page.is_closed()
+                if raise_after_context_close:
+                    raise RuntimeError("injected error after browser context close")
+            except Exception as error:
+                cleanup_errors.append(f"context: {type(error).__name__}: {error}")
+        if browser is not None:
+            try:
+                await browser.close()
+                if lifetime is not None:
+                    lifetime.browser_closed = not browser.is_connected()
+                    lifetime.page_closed = page is not None and page.is_closed()
+            except Exception as error:
+                cleanup_errors.append(f"browser: {type(error).__name__}: {error}")
+        try:
+            await playwright.stop()
+            if lifetime is not None:
+                lifetime.playwright_stopped = True
+        except Exception as error:
+            cleanup_errors.append(f"playwright: {type(error).__name__}: {error}")
+        if lifetime is not None:
+            lifetime.cleanup_errors = tuple(cleanup_errors)
+        if cleanup_errors and active_error is None:
+            raise RuntimeError("; ".join(cleanup_errors))
+
+
+async def refresh_browser_process_ids(lifetime: OwnedBrowserPage) -> None:
+    """Include Chrome processes observed after the page starts loading."""
+    browser_process_id, process_ids = await _browser_process_ids(lifetime.browser)
+    if browser_process_id != lifetime.browser_process_id:
+        raise RuntimeError("owned Chrome browser process ID changed")
+    lifetime.process_ids = tuple(sorted(set(lifetime.process_ids) | set(process_ids)))
+
+
+async def _browser_process_ids(browser: Browser) -> tuple[int, tuple[int, ...]]:
+    cdp = await browser.new_browser_cdp_session()
+    try:
+        send_command = _cdp_sender(cdp)
+        process_result = await send_command("SystemInfo.getProcessInfo")
+    finally:
+        await cdp.detach()
+    process_info = cast("list[dict[str, object]]", process_result["processInfo"])
+    process_ids = tuple(
+        process_id
+        for item in process_info
+        if isinstance(process_id := item.get("id"), int)
+    )
+    browser_process = next(
+        item for item in process_info if item.get("type") == "browser"
+    )
+    browser_process_id = browser_process.get("id")
+    if not isinstance(browser_process_id, int):
+        raise RuntimeError("Chrome browser process ID was not an integer")
+    return browser_process_id, process_ids
+
+
+def _cdp_sender(value: object) -> Callable[[str], Awaitable[dict[str, object]]]:
+    return cast("_CdpSession", value).send
+
+
+def wait_for_process_exit(
+    process_ids: Sequence[int], *, timeout_seconds: float = 10.0
+) -> tuple[int, ...]:
+    """Wait for owned process IDs to disappear without sending signals."""
+    deadline = perf_counter_ns() + int(timeout_seconds * 1_000_000_000)
+    wait = Event()
+    remaining = tuple(process_ids)
+    while remaining and perf_counter_ns() < deadline:
+        remaining = tuple(
+            process_id for process_id in remaining if _process_exists(process_id)
+        )
+        if remaining:
+            wait.wait(0.01)
+    return remaining
+
+
+def _process_exists(process_id: int) -> bool:
+    try:
+        kill(process_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def elapsed_ms(start_ns: int) -> float:

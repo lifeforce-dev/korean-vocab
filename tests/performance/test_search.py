@@ -1,6 +1,7 @@
 """Opt-in real Postgres, HTTP, and Chrome search measurements."""
 
 import asyncio
+import json
 import re
 import tracemalloc
 from collections.abc import Generator
@@ -11,16 +12,18 @@ from threading import Event
 from time import perf_counter_ns
 from typing import Any, cast
 from unittest.mock import patch as mock_patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
 from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import Page, async_playwright
+from playwright.async_api import Page
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import k_recall.search_service as search_service_module
+import tests.performance.support as performance_support
 from k_recall.config import Settings
 from k_recall.database import DatabaseResources
 from k_recall.main import create_app
@@ -32,13 +35,18 @@ from k_recall.search_service import (
     read_search_target,
 )
 from k_recall.service import seed_initial_corpus
+from tests.browser_support import LATE_CANCELLED_RESPONSES, hold_reader_responses
 from tests.performance.support import (
     Measurement,
+    OwnedBrowserPage,
     distribution,
     elapsed_ms,
     environment_record,
     instrumented_http_server,
+    owned_browser_page,
     owned_http_server,
+    refresh_browser_process_ids,
+    wait_for_process_exit,
     write_artifact,
 )
 from tests.scale_fixtures import (
@@ -182,6 +190,12 @@ def _case_resource_bounds(fixture: ScaleFixture, case: QueryCase) -> dict[str, i
         "reference": reference_count,
         "reference_label": reference_count,
     }
+
+
+def _entry_group_id(fixture: ScaleFixture, entry_id: str) -> str:
+    return next(
+        entry.group for entry in fixture.document.entries if entry.id == entry_id
+    )
 
 
 async def _request_sample(
@@ -579,17 +593,108 @@ async def _click_action(
 
 
 async def _browser_preflight(
-    page: Page, near_target_id: str, far_target_id: str
+    page: Page,
+    base_url: str,
+    near_target_id: str,
+    far_target_id: str,
+    revision: int,
+    source_group: str,
 ) -> dict[str, object]:
-    input_result = await _input_action(page)
-    await _prepare_browser_page(page, near_target_id)
-    search = page.locator("#_reader-search")
-    await search.fill("gade")
-    click_result = await _click_action(page, near_target_id, far_target_id)
-    return {
-        "input": asdict(input_result),
-        "click_while_search_pending": asdict(click_result),
-    }
+    releases: list[asyncio.Event] = []
+    arrived: asyncio.Queue[asyncio.Event] | None = None
+    try:
+        await page.add_init_script(LATE_CANCELLED_RESPONSES)
+        await page.goto(f"/?group={source_group}")
+        await page.wait_for_selector(f"#{near_target_id}")
+        arrived = await hold_reader_responses(page, base_url)
+        await page.locator("#_reader-search").fill("gade")
+        old_response = await asyncio.wait_for(arrived.get(), timeout=10)
+        releases.append(old_response)
+
+        await page.locator(f"#{near_target_id} a.entry-link").click()
+        target_response = await asyncio.wait_for(arrived.get(), timeout=10)
+        releases.append(target_response)
+        target_response.set()
+        await page.wait_for_function(
+            "count => window.readerLoads.length === count", arg=1, timeout=10_000
+        )
+        accepted = await _accepted_target_state(page)
+        _assert_accepted_target_state(accepted, far_target_id, revision)
+
+        old_response.set()
+        await page.wait_for_function(
+            "count => window.readerLoads.length === count", arg=2, timeout=10_000
+        )
+        after_old_response = await _accepted_target_state(page)
+        assert after_old_response == accepted
+        return {
+            "succeeded": True,
+            "status": 200,
+            "response_bytes": 0,
+            "duration_ms": 0.0,
+            "error": None,
+            "accepted_state": accepted,
+            "after_old_response": after_old_response,
+            "timing_claim": None,
+        }
+    except (AssertionError, PlaywrightError, TimeoutError) as error:
+        return {
+            "succeeded": False,
+            "status": None,
+            "response_bytes": 0,
+            "duration_ms": 0.0,
+            "error": f"{type(error).__name__}: {error}",
+            "timing_claim": None,
+        }
+    finally:
+        for release in releases:
+            release.set()
+        if arrived is not None:
+            while not arrived.empty():
+                arrived.get_nowait().set()
+        await asyncio.wait_for(page.unroute_all(behavior="wait"), timeout=10)
+
+
+async def _accepted_target_state(page: Page) -> dict[str, object]:
+    return cast(
+        "dict[str, object]",
+        await page.evaluate(
+            """() => {
+                const result = document.querySelector('#_reader-phrasebook-list');
+                const activeChip = document.querySelector(
+                    '.chip[data-group][aria-current="page"]'
+                );
+                return {
+                    resultHtml: result.innerHTML,
+                    targetId: result.dataset.targetId ?? null,
+                    revision: result.dataset.revision ?? null,
+                    query: document.querySelector('#_reader-search').value,
+                    group: activeChip?.dataset.group ?? '',
+                    resultGroup: result.dataset.group ?? '',
+                    path: location.pathname,
+                    search: location.search,
+                    hash: location.hash,
+                    focus: document.activeElement?.id ?? null,
+                    busy: result.getAttribute('aria-busy'),
+                };
+            }"""
+        ),
+    )
+
+
+def _assert_accepted_target_state(
+    state: dict[str, object], target_id: str, revision: int
+) -> None:
+    assert state["targetId"] == target_id
+    assert state["revision"] == str(revision)
+    assert state["query"] == ""
+    assert state["group"] == ""
+    assert state["resultGroup"] == ""
+    assert state["path"] == f"/entries/{target_id}"
+    assert parse_qs(str(state["search"]), keep_blank_values=True) == {}
+    assert state["hash"] == f"#{target_id}"
+    assert state["focus"] == target_id
+    assert state["busy"] == "false"
 
 
 @pytest.mark.parametrize("size", [5_000, 10_000])
@@ -843,34 +948,22 @@ async def test_real_chrome_search_preflight(
     )
     application = create_app(server_search_settings)
     with owned_http_server(application) as base_url:
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(channel="chrome")
-            context = await browser.new_context(
-                base_url=base_url,
-                viewport={"width": 1200, "height": 900},
-                reduced_motion="no-preference",
+        async with owned_browser_page(base_url) as lifetime:
+            result = await _browser_preflight(
+                lifetime.page,
+                base_url,
+                fixture.near_target_id,
+                fixture.far_target_id,
+                seeded.revision,
+                _entry_group_id(fixture, fixture.near_target_id),
             )
-            page = await context.new_page()
-            try:
-                await _prepare_browser_page(page, fixture.near_target_id)
-                results = await _browser_preflight(
-                    page, fixture.near_target_id, fixture.far_target_id
-                )
-            finally:
-                await context.close()
-                await browser.close()
-    failures = [
-        f"{name}: {result['error']}"
-        for name, value in results.items()
-        for result in [cast("Sample", value)]
-        if not bool(result["succeeded"])
-    ]
+    failures = [] if bool(result["succeeded"]) else [str(result["error"])]
     path = write_artifact(
-        f"browser-preflight-{size}.json",
+        f"browser-preflight-fix-01-{size}.json",
         {
             "size": size,
             "revision": seeded.revision,
-            "results": results,
+            "result": result,
             "failures": failures,
         },
     )
@@ -878,92 +971,37 @@ async def test_real_chrome_search_preflight(
         pytest.fail(f"{path}: " + "; ".join(failures))
 
 
-@pytest.mark.parametrize("size", [5_000, 10_000])
-async def test_real_chrome_search_matrix(
+def _browser_artifact(
+    *,
     size: int,
-    database_resources: DatabaseResources,
-    server_search_settings: Settings,
-) -> None:
-    fixture = build_scale_fixture(size)
-    seeded = await seed_initial_corpus(
-        database_resources.session_factory, fixture.document
-    )
-    application = create_app(server_search_settings)
-    failures: list[str] = []
-    with owned_http_server(application) as base_url:
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(channel="chrome")
-            context = await browser.new_context(
-                base_url=base_url,
-                viewport={"width": 1200, "height": 900},
-                reduced_motion="no-preference",
-            )
-            page = await context.new_page()
-            try:
-                await _prepare_browser_page(page, fixture.near_target_id)
-                preflight = await _browser_preflight(
-                    page, fixture.near_target_id, fixture.far_target_id
-                )
-                input_preflight = cast("Sample", preflight["input"])
-                click_preflight = cast(
-                    "Sample", preflight["click_while_search_pending"]
-                )
-                if not (
-                    bool(input_preflight["succeeded"])
-                    and bool(click_preflight["succeeded"])
-                ):
-                    path = write_artifact(
-                        f"browser-preflight-{size}.json",
-                        {"size": size, "revision": seeded.revision, **preflight},
-                    )
-                    pytest.fail(f"browser preflight failed; see {path}")
-
-                await _prepare_browser_page(page, fixture.near_target_id)
-                input_warmups = [
-                    asdict(await _input_action(page)) for _ in range(_WARMUPS)
-                ]
-                input_samples = [
-                    asdict(await _input_action(page)) for _ in range(_MEASURED)
-                ]
-
-                click_warmups: list[dict[str, object]] = []
-                for _ in range(_WARMUPS):
-                    await _prepare_browser_page(page, fixture.near_target_id)
-                    click_warmups.append(
-                        asdict(
-                            await _click_action(
-                                page, fixture.near_target_id, fixture.far_target_id
-                            )
-                        )
-                    )
-                click_samples: list[dict[str, object]] = []
-                for _ in range(_MEASURED):
-                    await _prepare_browser_page(page, fixture.near_target_id)
-                    click_samples.append(
-                        asdict(
-                            await _click_action(
-                                page, fixture.near_target_id, fixture.far_target_id
-                            )
-                        )
-                    )
-                chrome_version = browser.version
-            finally:
-                await context.close()
-                await browser.close()
-
+    revision: int,
+    chrome_version: str | None,
+    preflight: dict[str, object],
+    input_warmups: list[dict[str, object]],
+    input_samples: list[dict[str, object]],
+    click_warmups: list[dict[str, object]],
+    click_samples: list[dict[str, object]],
+    lifecycle_errors: list[dict[str, object]],
+    cleanup_records: list[dict[str, object]],
+    warmup_count: int,
+    measured_count: int,
+    complete: bool,
+) -> dict[str, object]:
     input_summary = _metric_distribution(input_samples, "duration_ms")
     click_summary = _metric_distribution(click_samples, "duration_ms")
-    for name, summary, p95, p99 in (
-        ("input-to-painted-result", input_summary, 300.0, 500.0),
-        ("related-click-to-painted-target", click_summary, 200.0, 350.0),
-    ):
-        if summary.get("errors"):
-            failures.append(f"{name}: {summary['errors']} measured errors")
-        if _summary_number(summary, "p95_ms") > p95:
-            failures.append(f"{name}: p95 exceeded {p95} ms")
-        if _summary_number(summary, "p99_ms") > p99:
-            failures.append(f"{name}: p99 exceeded {p99} ms")
-    artifact = {
+    failures: list[str] = []
+    if complete:
+        for name, summary, p95, p99 in (
+            ("input-to-painted-result", input_summary, 300.0, 500.0),
+            ("related-click-to-painted-target", click_summary, 200.0, 350.0),
+        ):
+            if summary.get("errors"):
+                failures.append(f"{name}: {summary['errors']} measured errors")
+            if _summary_number(summary, "p95_ms") > p95:
+                failures.append(f"{name}: p95 exceeded {p95} ms")
+            if _summary_number(summary, "p99_ms") > p99:
+                failures.append(f"{name}: p99 exceeded {p99} ms")
+    return {
         "environment": {
             **environment_record(),
             "chrome": chrome_version,
@@ -971,17 +1009,18 @@ async def test_real_chrome_search_matrix(
             "viewport": {"width": 1200, "height": 900},
             "reduced_motion": "no-preference",
         },
-        "fixture": {"size": size, "revision": seeded.revision},
+        "fixture": {"size": size, "revision": revision},
         "method": {
             "input_start": "capturing input event",
             "click_start": "capturing related-link click event",
             "end": "expected swap and focus followed by two animation frames",
             "input_includes_default_debounce": True,
-            "warmups_per_class": _WARMUPS,
-            "measured_per_class": _MEASURED,
+            "warmups_per_class": warmup_count,
+            "measured_per_class": measured_count,
             "quantiles": "nearest-rank over successful measured samples",
             "error_denominator": "all measured attempts",
         },
+        "complete": complete,
         "preflight": preflight,
         "input": {
             "warmups": input_warmups,
@@ -995,9 +1034,210 @@ async def test_real_chrome_search_matrix(
             "summary": click_summary,
             "budgets_ms": {"p95": 200, "p99": 350},
         },
+        "actual_attempts": {
+            "input_warmup": len(input_warmups),
+            "input_measured": len(input_samples),
+            "click_warmup": len(click_warmups),
+            "click_measured": len(click_samples),
+        },
+        "lifecycle_errors": lifecycle_errors,
+        "cleanup_records": cleanup_records,
         "failures": failures,
     }
-    path = write_artifact(f"browser-{size}.json", artifact)
+
+
+def _browser_cleanup_record(
+    lifetime: OwnedBrowserPage, remaining_process_ids: tuple[int, ...]
+) -> dict[str, object]:
+    return {
+        "browser_process_id": lifetime.browser_process_id,
+        "process_ids": lifetime.process_ids,
+        "remaining_process_ids": remaining_process_ids,
+        "page_closed": lifetime.page_closed,
+        "context_closed": lifetime.context_closed,
+        "browser_closed": lifetime.browser_closed,
+        "playwright_stopped": lifetime.playwright_stopped,
+        "cleanup_errors": lifetime.cleanup_errors,
+    }
+
+
+async def _run_browser_measurements(
+    *,
+    size: int,
+    fixture: ScaleFixture,
+    revision: int,
+    server_search_settings: Settings,
+    artifact_name: str,
+    warmup_count: int,
+    measured_count: int,
+    fail_preparation_at_click: int | None = None,
+    fail_during_teardown: bool = False,
+) -> str:
+    input_warmups: list[dict[str, object]] = []
+    input_samples: list[dict[str, object]] = []
+    click_warmups: list[dict[str, object]] = []
+    click_samples: list[dict[str, object]] = []
+    lifecycle_errors: list[dict[str, object]] = []
+    cleanup_records: list[dict[str, object]] = []
+    preflight: dict[str, object] = {}
+    chrome_version: str | None = None
+    current_phase = "resource acquisition"
+    current_class: str | None = None
+    current_index: int | None = None
+    complete = False
+    caught_error: BaseException | None = None
+
+    def persist() -> str:
+        return str(
+            write_artifact(
+                artifact_name,
+                _browser_artifact(
+                    size=size,
+                    revision=revision,
+                    chrome_version=chrome_version,
+                    preflight=preflight,
+                    input_warmups=input_warmups,
+                    input_samples=input_samples,
+                    click_warmups=click_warmups,
+                    click_samples=click_samples,
+                    lifecycle_errors=lifecycle_errors,
+                    cleanup_records=cleanup_records,
+                    warmup_count=warmup_count,
+                    measured_count=measured_count,
+                    complete=complete,
+                ),
+            )
+        )
+
+    application = create_app(server_search_settings)
+    try:
+        with owned_http_server(application) as base_url:
+            current_phase = "preflight"
+            async with owned_browser_page(base_url) as preflight_lifetime:
+                preflight = await _browser_preflight(
+                    preflight_lifetime.page,
+                    base_url,
+                    fixture.near_target_id,
+                    fixture.far_target_id,
+                    revision,
+                    _entry_group_id(fixture, fixture.near_target_id),
+                )
+                await refresh_browser_process_ids(preflight_lifetime)
+            preflight_remaining = wait_for_process_exit(preflight_lifetime.process_ids)
+            cleanup_records.append(
+                _browser_cleanup_record(preflight_lifetime, preflight_remaining)
+            )
+            assert not preflight_remaining
+            if not bool(preflight["succeeded"]):
+                raise RuntimeError(f"browser preflight failed: {preflight['error']}")
+            persist()
+
+            current_phase = "measurement setup"
+            lifetime: OwnedBrowserPage | None = None
+            try:
+                async with owned_browser_page(
+                    base_url, raise_after_context_close=fail_during_teardown
+                ) as lifetime:
+                    chrome_version = lifetime.browser.version
+                    await _prepare_browser_page(lifetime.page, fixture.near_target_id)
+                    await refresh_browser_process_ids(lifetime)
+                    for class_name, samples, count, action in (
+                        ("input", input_warmups, warmup_count, _input_action),
+                        ("input", input_samples, measured_count, _input_action),
+                    ):
+                        current_class = class_name
+                        for sample_index in range(count):
+                            current_index = sample_index
+                            current_phase = "action"
+                            samples.append(asdict(await action(lifetime.page)))
+                            persist()
+
+                    for current_class, samples, count in (
+                        ("related_click", click_warmups, warmup_count),
+                        ("related_click", click_samples, measured_count),
+                    ):
+                        for current_index in range(count):
+                            current_phase = "preparation"
+                            if (
+                                current_class == "related_click"
+                                and samples is click_samples
+                                and fail_preparation_at_click == current_index
+                            ):
+                                raise RuntimeError(
+                                    "injected browser preparation failure"
+                                )
+                            await _prepare_browser_page(
+                                lifetime.page, fixture.near_target_id
+                            )
+                            current_phase = "action"
+                            samples.append(
+                                asdict(
+                                    await _click_action(
+                                        lifetime.page,
+                                        fixture.near_target_id,
+                                        fixture.far_target_id,
+                                    )
+                                )
+                            )
+                            persist()
+                    current_phase = "teardown"
+            finally:
+                if lifetime is not None:
+                    remaining = wait_for_process_exit(lifetime.process_ids)
+                    cleanup_records.append(_browser_cleanup_record(lifetime, remaining))
+                    lifecycle_errors.extend(
+                        {
+                            "phase": "teardown",
+                            "class": current_class,
+                            "sample_index": current_index,
+                            "exception": error,
+                        }
+                        for error in lifetime.cleanup_errors
+                    )
+            current_phase = "server teardown"
+        complete = True
+        return persist()
+    except BaseException as error:
+        caught_error = error
+        lifecycle_errors.append(
+            {
+                "phase": current_phase,
+                "class": current_class,
+                "sample_index": current_index,
+                "exception": f"{type(error).__name__}: {error}",
+            }
+        )
+        raise
+    finally:
+        try:
+            persist()
+        except Exception:
+            if caught_error is None:
+                raise
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_real_chrome_search_matrix(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(size)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    path = await _run_browser_measurements(
+        size=size,
+        fixture=fixture,
+        revision=seeded.revision,
+        server_search_settings=server_search_settings,
+        artifact_name=f"browser-{size}.json",
+        warmup_count=_WARMUPS,
+        measured_count=_MEASURED,
+    )
+    artifact = performance_support.ARTIFACT_ROOT / f"browser-{size}.json"
+    payload = cast("dict[str, object]", json.loads(artifact.read_text()))
+    failures = cast("list[str]", payload["failures"])
     if failures:
         pytest.fail(f"{path}: " + "; ".join(failures))
 
@@ -1520,12 +1760,118 @@ async def test_maximum_fields_fanout_allocations_and_query_plans(
     )
 
 
-def test_owned_http_server_closes_after_injected_failure(
+async def test_owned_browser_and_http_server_close_after_injected_failure(
     server_search_settings: Settings,
 ) -> None:
     application = create_app(server_search_settings)
+    lifetime: OwnedBrowserPage | None = None
     with (
         pytest.raises(RuntimeError, match="injected measurement failure"),
-        owned_http_server(application),
+        owned_http_server(application) as base_url,
     ):
-        raise RuntimeError("injected measurement failure")
+        async with owned_browser_page(base_url) as lifetime:
+            await lifetime.page.goto("/")
+            await refresh_browser_process_ids(lifetime)
+            assert lifetime.browser_process_id in lifetime.process_ids
+            assert len(lifetime.process_ids) > 1
+            raise RuntimeError("injected measurement failure")
+    assert lifetime is not None
+    remaining_process_ids = wait_for_process_exit(lifetime.process_ids)
+    cleanup = _browser_cleanup_record(lifetime, remaining_process_ids)
+    assert cleanup["page_closed"] is True
+    assert cleanup["context_closed"] is True
+    assert cleanup["browser_closed"] is True
+    assert cleanup["playwright_stopped"] is True
+    assert cleanup["cleanup_errors"] == ()
+    assert remaining_process_ids == ()
+    write_artifact(
+        "browser-injected-cleanup-fix-01.json",
+        {
+            "exception": "RuntimeError: injected measurement failure",
+            "cleanup": cleanup,
+            "uvicorn_thread_and_listener_closed": True,
+        },
+    )
+
+
+@pytest.mark.parametrize("failure_phase", ["preparation", "teardown", "combined"])
+async def test_browser_failure_persists_completed_samples_and_cleanup(
+    failure_phase: str,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(5_000)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    artifact_name = f"browser-{failure_phase}-failure-fix-01.json"
+    expected_error = {
+        "preparation": "injected browser preparation failure",
+        "teardown": "injected error after browser context close",
+        "combined": "injected browser preparation failure",
+    }[failure_phase]
+    with pytest.raises(RuntimeError, match=expected_error):
+        await _run_browser_measurements(
+            size=5_000,
+            fixture=fixture,
+            revision=seeded.revision,
+            server_search_settings=server_search_settings,
+            artifact_name=artifact_name,
+            warmup_count=0,
+            measured_count=2,
+            fail_preparation_at_click=(
+                1 if failure_phase in ("preparation", "combined") else None
+            ),
+            fail_during_teardown=failure_phase in ("teardown", "combined"),
+        )
+
+    artifact_path = performance_support.ARTIFACT_ROOT / artifact_name
+    artifact = cast(
+        "dict[str, object]", json.loads(artifact_path.read_text(encoding="utf-8"))
+    )
+    assert artifact["complete"] is False
+    attempts = cast("dict[str, int]", artifact["actual_attempts"])
+    assert attempts == {
+        "input_warmup": 0,
+        "input_measured": 2,
+        "click_warmup": 0,
+        "click_measured": (1 if failure_phase in ("preparation", "combined") else 2),
+    }
+    input_record = cast("dict[str, object]", artifact["input"])
+    input_samples = cast("list[dict[str, object]]", input_record["measured"])
+    click_record = cast("dict[str, object]", artifact["related_click"])
+    click_samples = cast("list[dict[str, object]]", click_record["measured"])
+    assert len(input_samples) == attempts["input_measured"]
+    assert len(click_samples) == attempts["click_measured"]
+    assert all(sample["succeeded"] is True for sample in input_samples + click_samples)
+    assert all(
+        isinstance(sample["duration_ms"], int | float)
+        and float(sample["duration_ms"]) > 0
+        for sample in input_samples + click_samples
+    )
+    assert cast("dict[str, object]", input_record["summary"])["attempts"] == len(
+        input_samples
+    )
+    assert cast("dict[str, object]", click_record["summary"])["attempts"] == len(
+        click_samples
+    )
+    lifecycle_errors = cast("list[dict[str, object]]", artifact["lifecycle_errors"])
+    if failure_phase in ("preparation", "combined"):
+        assert any(
+            error["phase"] == "preparation"
+            and "injected browser preparation failure" in str(error["exception"])
+            for error in lifecycle_errors
+        )
+    if failure_phase in ("teardown", "combined"):
+        assert any(
+            error["phase"] == "teardown"
+            and "injected error after browser context close" in str(error["exception"])
+            for error in lifecycle_errors
+        )
+    cleanup_records = cast("list[dict[str, object]]", artifact["cleanup_records"])
+    assert len(cleanup_records) == 2
+    assert all(not record["remaining_process_ids"] for record in cleanup_records)
+    assert all(record["page_closed"] is True for record in cleanup_records)
+    assert all(record["context_closed"] is True for record in cleanup_records)
+    assert all(record["browser_closed"] is True for record in cleanup_records)
+    assert all(record["playwright_stopped"] is True for record in cleanup_records)
