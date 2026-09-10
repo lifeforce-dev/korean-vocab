@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import uvicorn
-from playwright.async_api import Page, Route, async_playwright, expect
+from playwright.async_api import Locator, Page, Route, async_playwright, expect
 
 from k_recall.config import Settings
 from k_recall.database import DatabaseResources
@@ -107,6 +107,46 @@ async def _browser_page(
             await browser.close()
 
 
+async def _assert_keyboard_focus_visible(page: Page, target: Locator) -> None:
+    await expect(target).to_have_count(1)
+    candidate_controls = page.locator(
+        "a[href], button:not([disabled]), input:not([disabled]), "
+        "select:not([disabled]), textarea:not([disabled]), "
+        "[tabindex]:not([tabindex='-1']), "
+        "[contenteditable]:not([contenteditable='false'])"
+    )
+    maximum_tabs = await candidate_controls.count()
+    for _ in range(maximum_tabs):
+        await page.keyboard.press("Tab")
+        if await target.evaluate("element => element === document.activeElement"):
+            break
+    else:
+        pytest.fail("Keyboard traversal did not reach the requested control")
+
+    await expect(target).to_be_focused()
+    assert await target.evaluate("element => element.matches(':focus-visible')")
+    await expect(target).to_be_in_viewport()
+    outline = await target.evaluate(
+        """element => {
+            const style = getComputedStyle(element);
+            const color = style.outlineColor;
+            const alphaText = color.includes("/")
+                ? color.slice(color.lastIndexOf("/") + 1)
+                : color.startsWith("rgba(")
+                    ? color.slice(color.lastIndexOf(",") + 1)
+                    : "1";
+            return {
+                alpha: color === "transparent" ? 0 : Number.parseFloat(alphaText),
+                style: style.outlineStyle,
+                width: Number.parseFloat(style.outlineWidth),
+            };
+        }"""
+    )
+    assert outline["style"] not in {"none", "hidden"}
+    assert outline["width"] > 0
+    assert outline["alpha"] > 0
+
+
 async def _publish_fixture(
     resources: DatabaseResources, corpus: CorpusDocument, message: str
 ) -> int:
@@ -154,6 +194,22 @@ def _collision_document(seed_document: CorpusDocument) -> CorpusDocument:
     return CorpusDocument.model_validate(
         changed.model_dump(mode="json", exclude_unset=True)
     )
+
+
+@pytest.mark.parametrize("width", (1200, 380))
+async def test_server_keyboard_focus_indicators_are_visible(
+    server_browser_url: str,
+    seeded_revision: int,
+    width: int,
+) -> None:
+    async with _browser_page(server_browser_url, width=width) as page:
+        await page.goto("/")
+        for target in (
+            page.locator("#_reader-search"),
+            page.locator('.chip[data-group="connectors"]'),
+            page.locator("#geureonikka a.entry-link").first,
+        ):
+            await _assert_keyboard_focus_visible(page, target)
 
 
 @pytest.mark.parametrize("width", (1200, 380))
