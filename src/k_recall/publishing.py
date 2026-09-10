@@ -4,7 +4,6 @@ from typing import cast
 
 # asyncpg 0.31.0 does not ship type stubs.
 from asyncpg import PostgresError  # pyright: ignore[reportMissingTypeStubs]
-from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,7 +28,7 @@ from k_recall.service import (
     CorpusServiceError,
     StorageUnavailableError,
     UnseededCorpusError,
-    UnsupportedCorpusSchemaError,
+    validate_revision_corpus,
 )
 
 __all__ = [
@@ -73,7 +72,7 @@ async def publish_corpus(
             if isinstance(request, RestoreRequest):
                 restored_from_id = request.revision
                 target = await _require_revision(session, restored_from_id)
-                corpus = _validated_corpus(target)
+                corpus = validate_revision_corpus(target)
                 allow_deletions = True
             else:
                 corpus = request.corpus
@@ -85,7 +84,7 @@ async def publish_corpus(
             if state.revision_id != request.expected_revision:
                 raise RevisionConflictError(state.revision_id)
             current = await _require_revision(session, state.revision_id)
-            previous = _validated_corpus(current)
+            previous = validate_revision_corpus(current)
             summary = _summarize(current.id, previous, corpus)
             if summary.deleted and not allow_deletions:
                 raise DeletionPermissionError(
@@ -141,18 +140,6 @@ async def _require_revision(session: AsyncSession, revision_id: int) -> ContentR
     if revision is None:
         raise RevisionNotFoundError("revision was not found")
     return revision
-
-
-def _validated_corpus(revision: ContentRevision) -> CorpusDocument:
-    try:
-        corpus = CorpusDocument.model_validate(revision.corpus)
-    except ValidationError as error:
-        raise UnsupportedCorpusSchemaError(
-            "stored corpus fails current schema validation"
-        ) from error
-    if corpus.schema_version != revision.schema_version:
-        raise UnsupportedCorpusSchemaError("stored corpus uses an unsupported schema")
-    return corpus
 
 
 def _metadata(revision: ContentRevision) -> RevisionMetadata:

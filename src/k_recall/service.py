@@ -10,6 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from k_recall.materialization import materialize_revision
+from k_recall.models import ContentRevision
 from k_recall.repository import (
     add_revision,
     get_published_revision,
@@ -26,6 +27,7 @@ __all__ = [
     "check_health",
     "read_published_corpus",
     "seed_initial_corpus",
+    "validate_revision_corpus",
 ]
 
 
@@ -81,6 +83,19 @@ async def read_published_corpus(session: AsyncSession) -> CorpusResponse:
             "published corpus uses an unsupported schema"
         )
     return CorpusResponse(revision=revision.id, corpus=corpus)
+
+
+def validate_revision_corpus(revision: ContentRevision) -> CorpusDocument:
+    """Validate stored JSON against the current schema and revision metadata."""
+    try:
+        corpus = CorpusDocument.model_validate(revision.corpus)
+    except ValidationError as error:
+        raise UnsupportedCorpusSchemaError(
+            "stored corpus fails current schema validation"
+        ) from error
+    if corpus.schema_version != revision.schema_version:
+        raise UnsupportedCorpusSchemaError("stored corpus uses an unsupported schema")
+    return corpus
 
 
 async def seed_initial_corpus(
