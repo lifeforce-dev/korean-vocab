@@ -641,8 +641,7 @@ def test_local_schema_and_restore_message_failures_use_validation_exit(
             str(seeded_revision),
             "--expected-revision",
             str(seeded_revision),
-            "--message",
-            f"{owner_token}\x00",
+            f"--message=-{owner_token}\x00",
         ]
     )
     assert (status, output) == (4, "")
