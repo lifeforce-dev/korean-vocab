@@ -167,12 +167,30 @@ def _query_cases(fixture: ScaleFixture, size: int) -> tuple[QueryCase, ...]:
     )
 
 
+def _case_resource_bounds(fixture: ScaleFixture, case: QueryCase) -> dict[str, int]:
+    entries = {entry.id: entry for entry in fixture.document.entries}
+    selected = [entries[entry_id] for entry_id in case.expected_ids]
+    reference_count = sum(
+        len(entry.notes.related or ()) + len(entry.notes.confusable or ())
+        for entry in selected
+    )
+    return {
+        "identity": 31,
+        "display_parent": len(selected),
+        "alias": sum(len(entry.heardAs) for entry in selected),
+        "usage": sum(len(entry.usages) for entry in selected),
+        "reference": reference_count,
+        "reference_label": reference_count,
+    }
+
+
 async def _request_sample(
     client: httpx.AsyncClient,
     registry: Registry | None,
     case: QueryCase,
     revision: int,
     measurement_id: str,
+    resource_bounds: dict[str, int] | None = None,
 ) -> tuple[Sample, tuple[str, ...]]:
     started = perf_counter_ns()
     response: httpx.Response | None = None
@@ -219,6 +237,21 @@ async def _request_sample(
         errors.append(f"SELECT count {probe['select_count']} exceeded {select_ceiling}")
     if int(probe.get("identity_rows", 0)) > 31:
         errors.append(f"selected {probe['identity_rows']} parent identities")
+    row_errors = probe.get("resource_row_errors", [])
+    if isinstance(row_errors, list):
+        errors.extend(str(error) for error in cast("list[object]", row_errors))
+    if resource_bounds is not None:
+        fetched_value = probe.get("fetched_rows")
+        if not isinstance(fetched_value, dict):
+            errors.append("diagnostic probe did not record fetched resource rows")
+        else:
+            fetched_rows = cast("dict[str, object]", fetched_value)
+            for resource, ceiling in resource_bounds.items():
+                actual = fetched_rows.get(resource)
+                if not isinstance(actual, int) or actual < 0:
+                    errors.append(f"{resource} row count was {actual!r}")
+                elif actual > ceiling:
+                    errors.append(f"{resource} rows {actual} exceeded {ceiling}")
     if any("content_revision.corpus" in statement for statement in statements):
         errors.append("request selected content_revision.corpus")
     sample: Sample = {
@@ -305,12 +338,18 @@ async def _measure_diagnostic_case(
     registry: Registry,
     case: QueryCase,
     revision: int,
+    resource_bounds: dict[str, int],
 ) -> tuple[dict[str, object], list[str]]:
     samples: list[Sample] = []
     statements: set[str] = set()
     for index in range(20):
         sample, executed = await _request_sample(
-            client, registry, case, revision, f"diagnostic-{case.name}-{index}"
+            client,
+            registry,
+            case,
+            revision,
+            f"diagnostic-{case.name}-{index}",
+            resource_bounds,
         )
         samples.append(sample)
         statements.update(executed)
@@ -352,6 +391,7 @@ async def _five_reader_sample(
     *,
     warmup_count: int,
     measured_count: int,
+    resource_bounds: dict[str, int] | None = None,
 ) -> dict[str, object]:
     case = QueryCase(
         "five-reader-exact", "/", (("q", "gadeun"),), expected_ids, "direct"
@@ -367,6 +407,7 @@ async def _five_reader_sample(
                     case,
                     revision,
                     f"concurrent-{phase}-{group_index}-{reader_index}",
+                    resource_bounds,
                 )
                 for reader_index in range(5)
             )
@@ -645,7 +686,11 @@ async def test_real_http_search_matrix(
         async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
             for case in cases:
                 diagnostic, diagnostic_failures = await _measure_diagnostic_case(
-                    client, registry, case, seeded.revision
+                    client,
+                    registry,
+                    case,
+                    seeded.revision,
+                    _case_resource_bounds(fixture, case),
                 )
                 diagnostic_results.append(diagnostic)
                 failures.extend(diagnostic_failures)
@@ -656,6 +701,16 @@ async def test_real_http_search_matrix(
                 (fixture.exact_id, fixture.substring_id),
                 warmup_count=0,
                 measured_count=20,
+                resource_bounds=_case_resource_bounds(
+                    fixture,
+                    QueryCase(
+                        "five-reader-exact",
+                        "/",
+                        (("q", "gadeun"),),
+                        (fixture.exact_id, fixture.substring_id),
+                        "direct",
+                    ),
+                ),
             )
     diagnostic_reader_summary = cast(
         "dict[str, object]", diagnostic_concurrency["reader_summary"]
@@ -714,6 +769,64 @@ async def test_real_http_search_matrix(
         "failures": failures,
     }
     path = write_artifact(f"http-{size}.json", artifact)
+    if failures:
+        pytest.fail(f"{path}: " + "; ".join(failures))
+
+
+@pytest.mark.parametrize("size", [5_000, 10_000])
+async def test_real_http_search_resource_diagnostics(
+    size: int,
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(size)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    cases = _query_cases(fixture, size)
+    diagnostic_results: list[dict[str, object]] = []
+    failures: list[str] = []
+    application = create_app(server_search_settings)
+    with instrumented_http_server(application) as (base_url, registry):
+        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+            for case in cases:
+                diagnostic, case_failures = await _measure_diagnostic_case(
+                    client,
+                    registry,
+                    case,
+                    seeded.revision,
+                    _case_resource_bounds(fixture, case),
+                )
+                diagnostic_results.append(diagnostic)
+                failures.extend(case_failures)
+            exact_case = QueryCase(
+                "five-reader-exact",
+                "/",
+                (("q", "gadeun"),),
+                (fixture.exact_id, fixture.substring_id),
+                "direct",
+            )
+            concurrency = await _five_reader_sample(
+                client,
+                registry,
+                seeded.revision,
+                exact_case.expected_ids,
+                warmup_count=0,
+                measured_count=20,
+                resource_bounds=_case_resource_bounds(fixture, exact_case),
+            )
+    reader_summary = cast("dict[str, object]", concurrency["reader_summary"])
+    if reader_summary.get("errors"):
+        failures.append(f"five-reader diagnostic: {reader_summary['errors']} errors")
+    path = write_artifact(
+        f"resource-diagnostics-fix-01-{size}.json",
+        {
+            "size": size,
+            "diagnostics": diagnostic_results,
+            "five_reader_diagnostic": concurrency,
+            "failures": failures,
+        },
+    )
     if failures:
         pytest.fail(f"{path}: " + "; ".join(failures))
 

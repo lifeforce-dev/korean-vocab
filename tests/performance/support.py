@@ -29,6 +29,7 @@ from starlette.responses import Response
 import k_recall.search_service as search_service
 from k_recall.routers import reader
 from k_recall.search_repository import FuzzyCandidate
+from tests.search_resource_support import FETCHED_RESOURCES, selected_search_resources
 
 __all__ = [
     "ARTIFACT_ROOT",
@@ -120,6 +121,8 @@ def _new_probe() -> Probe:
         "candidate_count": 0,
         "selected_rows": 0,
         "identity_rows": 0,
+        "fetched_rows": dict.fromkeys(FETCHED_RESOURCES, 0),
+        "resource_row_errors": [],
         "statements": [],
     }
 
@@ -182,11 +185,20 @@ def instrumented_http_server(
         statements = cast("list[str]", probe["statements"])
         statements.append(" ".join(statement.split()))
         rowcount = getattr(cursor, "rowcount", -1)
+        resources = selected_search_resources(context)
+        if resources and (not isinstance(rowcount, int) or rowcount < 0):
+            row_errors = cast("list[str]", probe["resource_row_errors"])
+            row_errors.append(
+                f"classified {sorted(resources)!r} returned row count {rowcount!r}"
+            )
+            return
         if isinstance(rowcount, int) and rowcount > 0:
             probe["selected_rows"] = int(probe["selected_rows"]) + rowcount
-            normalized = " ".join(statement.split())
-            if "revision_entry.id" in normalized and " LIMIT " in normalized:
-                probe["identity_rows"] = max(int(probe["identity_rows"]), rowcount)
+        if isinstance(rowcount, int) and rowcount >= 0:
+            fetched_rows = cast("dict[str, int]", probe["fetched_rows"])
+            for resource in resources:
+                fetched_rows[resource] += rowcount
+            probe["identity_rows"] = fetched_rows["identity"]
 
     real_candidates = search_service.stream_fuzzy_candidates
     real_osa_distance = search_service.osa_distance

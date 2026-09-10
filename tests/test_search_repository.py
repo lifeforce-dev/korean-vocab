@@ -7,16 +7,8 @@ from dataclasses import dataclass
 import pytest
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
-from sqlalchemy.sql import Select
-from sqlalchemy.sql.schema import Column
 
 from k_recall.database import DatabaseResources
-from k_recall.models import (
-    RevisionAlias,
-    RevisionEntry,
-    RevisionReference,
-    RevisionUsage,
-)
 from k_recall.schemas import MAX_REVISION, CorpusDocument
 from k_recall.search_repository import load_entries, select_direct_page
 from k_recall.search_service import (
@@ -26,6 +18,7 @@ from k_recall.search_service import (
     read_search_target,
 )
 from k_recall.service import seed_initial_corpus
+from tests.search_resource_support import selected_search_resources
 from tests.search_support import SearchResult, fixture_corpus, load_search_fixture
 
 
@@ -34,30 +27,6 @@ class QueryRead:
     statement: str
     row_count: int
     resources: frozenset[str]
-
-
-def _selected_resources(context: object) -> frozenset[str]:
-    compiled = getattr(context, "compiled", None)
-    selected = compiled.statement if compiled is not None else None
-    if not isinstance(selected, Select):
-        return frozenset()
-    columns = {
-        (column.table.name, column.key)
-        for column in selected.selected_columns
-        if isinstance(column, Column)
-    }
-    resources: set[str] = set()
-    if (RevisionEntry.__tablename__, "gloss") in columns:
-        resources.add("display_parent")
-    elif (RevisionEntry.__tablename__, "roman") in columns:
-        resources.add("reference_label")
-    if (RevisionAlias.__tablename__, "value") in columns:
-        resources.add("alias")
-    if (RevisionUsage.__tablename__, "label") in columns:
-        resources.add("usage")
-    if (RevisionReference.__tablename__, "target_entry_id") in columns:
-        resources.add("reference")
-    return frozenset(resources)
 
 
 def _fetched_rows(reads: list[QueryRead], resource: str) -> int:
@@ -81,8 +50,11 @@ async def capture_reads(
     ) -> None:
         if statement.lstrip().upper().startswith("SELECT"):
             row_count = getattr(cursor, "rowcount", None)
+            resources = selected_search_resources(context)
             assert isinstance(row_count, int)
-            reads.append(QueryRead(statement, row_count, _selected_resources(context)))
+            if resources:
+                assert row_count >= 0
+            reads.append(QueryRead(statement, row_count, resources))
 
     event.listen(resources.engine.sync_engine, "after_cursor_execute", capture)
     try:
@@ -211,6 +183,7 @@ async def test_default_page_bounds_parent_selection_and_high_fanout_children(
         <= 6000
     )
     assert len(reads) <= 8
+    assert _fetched_rows(reads, "identity") <= 31
     assert _fetched_rows(reads, "display_parent") <= 30
     assert _fetched_rows(reads, "alias") <= 3000
     assert _fetched_rows(reads, "usage") <= 3000
@@ -248,7 +221,10 @@ async def test_default_page_bounds_parent_selection_and_high_fanout_children(
     assert not any(
         "strpos" in read.statement or " OFFSET " in read.statement for read in reads
     )
-    async with database_resources.session() as session:
+    async with (
+        database_resources.session() as session,
+        capture_reads(database_resources) as reads,
+    ):
         identities = await select_direct_page(
             session,
             revision=seeded.revision,
@@ -257,7 +233,8 @@ async def test_default_page_bounds_parent_selection_and_high_fanout_children(
             offset=0,
             limit=30,
         )
-        assert len(identities) == min(size, 31)
+    assert len(identities) == min(size, 31)
+    assert _fetched_rows(reads, "identity") <= 31
 
 
 async def test_loader_preserves_optional_presence_duplicates_and_skinny_labels(
