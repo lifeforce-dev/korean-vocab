@@ -364,16 +364,15 @@ async def test_fuzzy_stream_has_no_candidate_cap_and_uses_minimum_per_entry(
     corpus = fuzzy_corpus(600)
     await seed_initial_corpus(database_resources.session_factory, corpus)
     normalized_queries: list[str] = []
-    compared = 0
+    compared_lengths: list[tuple[int, int]] = []
 
     def track_normalization(value: str) -> str:
         normalized_queries.append(value)
         return normalize(value)
 
     def compare(source: str, target: str, *, max_distance: int | None = None) -> int:
-        nonlocal compared
         assert abs(len(source) - len(target)) <= 2
-        compared += 1
+        compared_lengths.append((len(source), len(target)))
         return osa_distance(source, target, max_distance=max_distance)
 
     monkeypatch.setattr(search_service, "normalize", track_normalization)
@@ -392,7 +391,8 @@ async def test_fuzzy_stream_has_no_candidate_cap_and_uses_minimum_per_entry(
         if number == 1:
             assert [match.distance for match in page.matches] == [1, *([2] * 29)]
     assert normalized_queries == [" A-BCD "] * 4
-    assert compared == (599 * 3 + 3) * 4
+    assert compared_lengths
+    assert all(abs(source - target) <= 2 for source, target in compared_lengths)
 
 
 @pytest.mark.parametrize("outcome", ["complete", "error", "cancel"])

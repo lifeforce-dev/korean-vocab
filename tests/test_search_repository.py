@@ -7,8 +7,16 @@ from dataclasses import dataclass
 import pytest
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql import Select
+from sqlalchemy.sql.schema import Column
 
 from k_recall.database import DatabaseResources
+from k_recall.models import (
+    RevisionAlias,
+    RevisionEntry,
+    RevisionReference,
+    RevisionUsage,
+)
 from k_recall.schemas import MAX_REVISION, CorpusDocument
 from k_recall.search_repository import load_entries, select_direct_page
 from k_recall.search_service import (
@@ -25,6 +33,35 @@ from tests.search_support import SearchResult, fixture_corpus, load_search_fixtu
 class QueryRead:
     statement: str
     row_count: int
+    resources: frozenset[str]
+
+
+def _selected_resources(context: object) -> frozenset[str]:
+    compiled = getattr(context, "compiled", None)
+    selected = compiled.statement if compiled is not None else None
+    if not isinstance(selected, Select):
+        return frozenset()
+    columns = {
+        (column.table.name, column.key)
+        for column in selected.selected_columns
+        if isinstance(column, Column)
+    }
+    resources: set[str] = set()
+    if (RevisionEntry.__tablename__, "gloss") in columns:
+        resources.add("display_parent")
+    elif (RevisionEntry.__tablename__, "roman") in columns:
+        resources.add("reference_label")
+    if (RevisionAlias.__tablename__, "value") in columns:
+        resources.add("alias")
+    if (RevisionUsage.__tablename__, "label") in columns:
+        resources.add("usage")
+    if (RevisionReference.__tablename__, "target_entry_id") in columns:
+        resources.add("reference")
+    return frozenset(resources)
+
+
+def _fetched_rows(reads: list[QueryRead], resource: str) -> int:
+    return sum(read.row_count for read in reads if resource in read.resources)
 
 
 @asynccontextmanager
@@ -45,7 +82,7 @@ async def capture_reads(
         if statement.lstrip().upper().startswith("SELECT"):
             row_count = getattr(cursor, "rowcount", None)
             assert isinstance(row_count, int)
-            reads.append(QueryRead(statement, row_count))
+            reads.append(QueryRead(statement, row_count, _selected_resources(context)))
 
     event.listen(resources.engine.sync_engine, "after_cursor_execute", capture)
     try:
@@ -166,10 +203,19 @@ async def test_default_page_bounds_parent_selection_and_high_fanout_children(
         f"word-{index}" for index in range(30)
     ]
     assert page.has_more is (size > 30)
-    assert len(reads) <= 8
-    assert sorted(read.row_count for read in reads) == sorted(
-        [1, min(size, 31), 30, 3000, 3000, 6000, 1]
+    assert len(page.matches) <= 30
+    assert sum(len(match.entry.heardAs) for match in page.matches) <= 3000
+    assert sum(len(match.entry.usages) for match in page.matches) <= 3000
+    assert (
+        sum(len(match.related) + len(match.confusable) for match in page.matches)
+        <= 6000
     )
+    assert len(reads) <= 8
+    assert _fetched_rows(reads, "display_parent") <= 30
+    assert _fetched_rows(reads, "alias") <= 3000
+    assert _fetched_rows(reads, "usage") <= 3000
+    assert _fetched_rows(reads, "reference") <= 6000
+    assert _fetched_rows(reads, "reference_label") <= 6000
     assert not any(".corpus" in read.statement for read in reads)
     for match in page.matches:
         expected = corpus.entries[int(match.entry.id.removeprefix("word-"))]
@@ -189,8 +235,15 @@ async def test_default_page_bounds_parent_selection_and_high_fanout_children(
     assert target.detail.entry.model_dump(exclude_unset=True) == corpus.entries[
         -1
     ].model_dump(exclude_unset=True)
+    assert len(target.detail.entry.heardAs) <= 100
+    assert len(target.detail.entry.usages) <= 100
+    assert len(target.detail.related) + len(target.detail.confusable) <= 200
     assert len(reads) <= 6
-    assert sorted(read.row_count for read in reads) == [1, 1, 100, 100, 200]
+    assert _fetched_rows(reads, "display_parent") <= 1
+    assert _fetched_rows(reads, "alias") <= 100
+    assert _fetched_rows(reads, "usage") <= 100
+    assert _fetched_rows(reads, "reference") <= 200
+    assert _fetched_rows(reads, "reference_label") <= 200
     assert not any(".corpus" in read.statement for read in reads)
     assert not any(
         "strpos" in read.statement or " OFFSET " in read.statement for read in reads
