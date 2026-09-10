@@ -998,6 +998,91 @@ async def _assert_reader_page(
     assert parse_qs(address.query, keep_blank_values=True) == parameters
 
 
+@pytest.mark.parametrize("link_kind", ["group", "page", "target"])
+@pytest.mark.parametrize("click_kind", ["modifier", "middle"])
+async def test_server_modified_links_open_native_pages_and_preserve_reader(
+    server_browser_url: str,
+    seeded_revision: int,
+    link_kind: str,
+    click_kind: str,
+) -> None:
+    async with _browser_page(server_browser_url) as page:
+        await page.goto("/?group=connectors&limit=1")
+        await page.get_by_role("button", name="Refresh words").click()
+        await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
+            "aria-busy", "false"
+        )
+        requests: list[str] = []
+        page.on(
+            "request",
+            lambda request: (
+                requests.append(request.url)
+                if request.headers.get("hx-request") == "true"
+                else None
+            ),
+        )
+        match link_kind:
+            case "group":
+                link = page.locator('.chips .chip[data-group="reactions"]')
+            case "page":
+                link = page.get_by_role("link", name="Next page")
+            case "target":
+                link = page.locator("#geureonikka a.entry-link").first
+            case _:
+                pytest.fail(f"Unknown link kind {link_kind}")
+        await link.evaluate(
+            "element => { const label = document.createElement('span'); "
+            "label.textContent = element.textContent; element.replaceChildren(label); }"
+        )
+        original_url = page.url
+        original_html = await page.locator("#_reader-phrasebook-list").inner_html()
+        original_controls = await page.locator(".bar").inner_html()
+        async with page.context.expect_page(timeout=5000) as opened:
+            if click_kind == "modifier":
+                await link.locator("span").click(modifiers=["ControlOrMeta"])
+            else:
+                await link.locator("span").click(button="middle")
+        opened_page = await opened.value
+        try:
+            await opened_page.wait_for_load_state("domcontentloaded")
+            if link_kind == "target":
+                result = opened_page.locator("#_reader-phrasebook-list")
+                await expect(result).to_have_attribute("data-target-id", "geuraeseo")
+                await expect(result).to_have_attribute(
+                    "data-revision", str(seeded_revision)
+                )
+                assert await result.locator("article").evaluate_all(
+                    "entries => entries.map(entry => entry.id)"
+                ) == ["geuraeseo"]
+                address = urlsplit(opened_page.url)
+                assert address.path == "/entries/geuraeseo"
+                assert address.fragment == "geuraeseo"
+                assert parse_qs(address.query) == {"revision": [str(seeded_revision)]}
+            else:
+                await _assert_reader_page(
+                    opened_page,
+                    entry_ids=["maja" if link_kind == "group" else "geuraeseo"],
+                    query="",
+                    group="reactions" if link_kind == "group" else "connectors",
+                    page_number=1 if link_kind == "group" else 2,
+                    limit=1,
+                    revision=seeded_revision,
+                    has_more=True,
+                    url_revision=seeded_revision if link_kind == "page" else None,
+                )
+            assert requests == []
+            assert page.url == original_url
+            assert await page.locator("#_reader-phrasebook-list").inner_html() == (
+                original_html
+            )
+            assert await page.locator(".bar").inner_html() == original_controls
+            await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
+                "aria-busy", "false"
+            )
+        finally:
+            await opened_page.close()
+
+
 _LATE_CANCELLED_RESPONSES = """
 window.readerLoads = [];
 const open = XMLHttpRequest.prototype.open;

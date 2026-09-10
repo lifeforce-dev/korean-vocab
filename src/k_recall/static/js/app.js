@@ -175,6 +175,16 @@ function followAddress() {
   }
 }
 
+for (const eventName of ["click", "auxclick"]) {
+  document.addEventListener(eventName, (event) => {
+    if (!(event.target instanceof Element)) return;
+    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) return;
+    const link = event.target.closest(`a[href][hx-get][hx-target="${resultSelector}"]`);
+    // HTMX cancels non-boosted anchor defaults before its confirmation event.
+    if (link) event.stopPropagation();
+  }, { capture: true });
+}
+
 document.addEventListener("htmx:confirm", (event) => {
   if (event.detail.target?.id !== "_reader-phrasebook-list") return;
   const source = event.detail.elt;
