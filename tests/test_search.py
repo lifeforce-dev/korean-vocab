@@ -1,9 +1,14 @@
 """Search contract tests retained independently of the browser ranker."""
 
 import runpy
+import sys
+import tracemalloc
 import unicodedata
+from collections.abc import Callable
 from itertools import product
 from pathlib import Path
+from random import Random
+from types import FrameType
 
 import pytest
 
@@ -17,6 +22,8 @@ from tests.search_support import (
     osa_oracle,
     rank_fixture,
 )
+
+type TraceFunction = Callable[[FrameType, str, object], TraceFunction | None]
 
 
 def test_unknown_unicode_version_fails_before_normalizing(
@@ -160,3 +167,55 @@ def test_full_ordered_result_records_match_frozen_javascript() -> None:
 
 def test_frozen_seed_preserves_original_content(seed_document: CorpusDocument) -> None:
     assert fixture_corpus("seed").model_dump() == seed_document.model_dump()
+
+
+def test_longer_distance_bands_match_the_full_matrix_at_both_edges() -> None:
+    random = Random(604)
+    alphabet = "ab\u3131\U0001f600\ud800\udc00"
+    for _ in range(100):
+        source = "".join(random.choices(alphabet, k=random.randrange(5, 90)))
+        index = random.randrange(1, len(source) - 1)
+        targets = (
+            source[:index] + "xy" + source[index:],
+            source[:index] + source[index + 2 :],
+            source[:index] + source[index + 1] + source[index] + source[index + 2 :],
+            "xy" + source[:-2],
+            source[2:] + "xy",
+            "".join(random.choices(alphabet, k=len(source))),
+        )
+        for target in targets:
+            expected = osa_oracle(source, target)
+            assert osa_distance(source, target) == expected
+            for threshold in range(5):
+                for left, right in ((source, target), (target, source)):
+                    assert osa_distance(left, right, max_distance=threshold) == min(
+                        expected, threshold + 1
+                    ), (source, target, threshold)
+
+
+def test_maximum_normalized_fields_use_linear_work_and_memory_at_fixed_threshold() -> (
+    None
+):
+    source = normalize("\ud7a3" * MAX_TEXT_LENGTH)
+    target = source[:-2] + source[-1] + source[-2]
+    line_events = 0
+
+    def trace(frame: FrameType, event: str, argument: object) -> TraceFunction:
+        nonlocal line_events
+        if event == "line" and frame.f_code is osa_distance.__code__:
+            line_events += 1
+            if line_events > 100 * len(source):
+                raise AssertionError("fixed-threshold OSA exceeded linear work budget")
+        return trace
+
+    previous_trace = sys.gettrace()
+    tracemalloc.start()
+    try:
+        sys.settrace(trace)
+        assert osa_distance(source, target, max_distance=2) == 1
+        sys.settrace(previous_trace)
+        _, peak = tracemalloc.get_traced_memory()
+        assert peak < 8 * 1024 * 1024
+    finally:
+        sys.settrace(previous_trace)
+        tracemalloc.stop()

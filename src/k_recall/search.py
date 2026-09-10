@@ -76,12 +76,21 @@ def osa_distance(source: str, target: str, *, max_distance: int | None = None) -
         unit
         for (unit,) in iter_unpack("<H", target.encode("utf-16-le", "surrogatepass"))
     ]
-    previous_previous = [0] * (target_length + 1)
-    previous = list(range(target_length + 1))
-    current = [0] * (target_length + 1)
+    band = max(source_length, target_length) if max_distance is None else max_distance
+    unreachable = source_length + target_length + 1
+    previous_previous = [unreachable] * (target_length + 1)
+    previous = [
+        column if column <= band else unreachable for column in range(target_length + 1)
+    ]
+    current = [unreachable] * (target_length + 1)
     for row, source_unit in enumerate(source_units, 1):
-        current[0] = row
-        for column, target_unit in enumerate(target_units, 1):
+        start, end = max(1, row - band), min(target_length, row + band)
+        current[start - 1] = row if start == 1 and row <= band else unreachable
+        if end < target_length:
+            current[end + 1] = unreachable
+        # A path costing at most band cannot leave this diagonal, even by transposition.
+        for column in range(start, end + 1):
+            target_unit = target_units[column - 1]
             current[column] = min(
                 previous[column] + 1,
                 current[column - 1] + 1,
