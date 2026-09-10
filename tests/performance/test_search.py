@@ -951,6 +951,27 @@ async def test_scale_publication_restore_and_current_revision(
         "one": changed_document("one"),
         "two": changed_document("two"),
     }
+    validation_fixture = writer_fixtures["one"]
+    assert (
+        sum(
+            before != after
+            for before, after in zip(
+                fixture.document.groups, validation_fixture.document.groups, strict=True
+            )
+        )
+        == 1
+    )
+    assert (
+        sum(
+            before != after
+            for before, after in zip(
+                fixture.document.entries,
+                validation_fixture.document.entries,
+                strict=True,
+            )
+        )
+        == 2
+    )
     for writer_fixture in writer_fixtures.values():
         assert (
             len(
@@ -987,15 +1008,29 @@ async def test_scale_publication_restore_and_current_revision(
             original_owner_document = original_owner_response.json()
             validation_body = {
                 "expected_revision": seeded.revision,
-                "corpus": original_corpus,
+                "corpus": writer_fixtures["one"].document.model_dump(
+                    mode="json", exclude_unset=True
+                ),
                 "message": "scale validation",
             }
             validation = await client.post(
                 "/api/publishing/validate", headers=owner_headers, json=validation_body
             )
             assert validation.status_code == 200
-            assert validation.json()["unchanged"] is True
+            validation_summary = {
+                "revision": seeded.revision,
+                "added": 0,
+                "updated": 3,
+                "deleted": 0,
+                "unchanged": False,
+            }
+            assert validation.json() == validation_summary
             assert (await client.get("/api/corpus")).json() == original_public
+            owner_after_validation = await client.get(
+                f"/api/publishing/revisions/{seeded.revision}",
+                headers=owner_headers,
+            )
+            assert owner_after_validation.json() == original_owner_document
             validation_history = await client.get(
                 "/api/publishing/revisions", headers=owner_headers
             )
@@ -1218,6 +1253,7 @@ async def test_scale_publication_restore_and_current_revision(
             statuses.update(
                 {
                     "validation": validation.status_code,
+                    "validation_summary": validation_summary,
                     "stale_after_publish": [
                         stale_page.status_code,
                         stale_target.status_code,
@@ -1244,7 +1280,7 @@ async def test_scale_publication_restore_and_current_revision(
         )
     assert revision_count == 3
     write_artifact(
-        f"publication-{size}.json",
+        f"publication-fix-01-{size}.json",
         {"size": size, "statuses": statuses, "append_only_revision_count": 3},
     )
 
