@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from os import getpid
 from threading import Thread
 from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import uvicorn
@@ -936,6 +937,67 @@ async def _reader_action(page: Page, action: str) -> None:
             pytest.fail(f"Unknown reader action {action}")
 
 
+async def _assert_reader_controls(
+    page: Page, *, query: str, group: str, limit: int, revision: int
+) -> None:
+    await expect(page.locator("#_reader-phrasebook")).to_have_attribute(
+        "data-revision", str(revision)
+    )
+    for form_name in ("search-form", "refresh-form"):
+        form = page.locator(f".{form_name}")
+        for name, value in {"q": query, "group": group, "limit": str(limit)}.items():
+            await expect(form.locator(f'[name="{name}"]')).to_have_value(value)
+    selected = page.locator(".chips .chip[aria-current=page]")
+    if group:
+        await expect(selected).to_have_attribute("data-group", group)
+    else:
+        await expect(selected).to_have_count(0)
+
+
+async def _assert_reader_page(
+    page: Page,
+    *,
+    entry_ids: list[str],
+    query: str,
+    group: str,
+    page_number: int,
+    limit: int,
+    revision: int,
+    has_more: bool,
+    url_revision: int | None = None,
+) -> None:
+    result = page.locator("#_reader-phrasebook-list")
+    await expect(result).to_have_attribute("data-page", str(page_number))
+    assert await result.evaluate("element => ({...element.dataset})") == {
+        "revision": str(revision),
+        "query": query,
+        "group": group,
+        "page": str(page_number),
+        "limit": str(limit),
+        "hasMore": str(has_more).lower(),
+    }
+    assert (
+        await result.locator("article[data-entry-id]").evaluate_all(
+            "entries => entries.map(entry => entry.id)"
+        )
+        == entry_ids
+    )
+    await _assert_reader_controls(
+        page, query=query, group=group, limit=limit, revision=revision
+    )
+    address = urlsplit(page.url)
+    assert address.path == "/"
+    assert address.fragment == ""
+    parameters = {"page": [str(page_number)], "limit": [str(limit)]}
+    if query:
+        parameters["q"] = [query]
+    if group:
+        parameters["group"] = [group]
+    if url_revision is not None:
+        parameters["revision"] = [str(url_revision)]
+    assert parse_qs(address.query, keep_blank_values=True) == parameters
+
+
 _LATE_CANCELLED_RESPONSES = """
 window.readerLoads = [];
 const open = XMLHttpRequest.prototype.open;
@@ -990,12 +1052,10 @@ async def _hold_reader_responses(
 )
 async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
     server_browser_url: str,
-    database_resources: DatabaseResources,
-    seed_document: CorpusDocument,
+    seeded_revision: int,
     older: str,
     newer: str,
 ) -> None:
-    await seed_initial_corpus(database_resources.session_factory, seed_document)
     async with _browser_page(server_browser_url) as page:
         await page.add_init_script(_LATE_CANCELLED_RESPONSES)
         await page.goto("/?group=connectors&limit=1")
@@ -1008,6 +1068,34 @@ async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
         await page.wait_for_function("() => window.readerLoads.length === 1")
         result = page.locator("#_reader-phrasebook-list")
         await expect(result).to_have_attribute("aria-busy", "false")
+        if newer == "target":
+            assert await result.evaluate("element => ({...element.dataset})") == {
+                "revision": str(seeded_revision),
+                "targetId": "geuraeseo",
+                "readerUrl": "/",
+                "entryUrl": "/entries/_id_",
+            }
+            assert await result.locator("article[data-entry-id]").evaluate_all(
+                "entries => entries.map(entry => entry.id)"
+            ) == ["geuraeseo"]
+            await _assert_reader_controls(
+                page, query="", group="", limit=1, revision=seeded_revision
+            )
+            address = urlsplit(page.url)
+            assert address.path == "/entries/geuraeseo"
+            assert address.fragment == "geuraeseo"
+            assert parse_qs(address.query, keep_blank_values=True) == {}
+        else:
+            await _assert_reader_page(
+                page,
+                entry_ids=["geuraeseo" if newer == "page" else "geureonikka"],
+                query={"search": "exactly", "refresh": "kulonikka", "page": ""}[newer],
+                group="connectors",
+                page_number=2 if newer == "page" else 1,
+                limit=1,
+                revision=seeded_revision,
+                has_more=newer == "page",
+            )
         accepted_html = await result.inner_html()
         accepted_controls = await page.locator(".bar").inner_html()
         accepted_url = page.url
@@ -1020,6 +1108,8 @@ async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
         await expect(page.get_by_role("alert")).to_have_count(0)
         if newer == "target":
             await expect(page.locator("#geuraeseo")).to_be_focused()
+        elif newer == "search":
+            await expect(page.locator("#_reader-search")).to_be_focused()
         assert await page.evaluate("window.__cspViolations") == []
 
 
