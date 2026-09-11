@@ -14,25 +14,25 @@ Rendered by GET / for full bounded navigation.
   <header class="bar">
     <div class="bar-inner">
       <div class="reader-forms">
-        <form class="search-form" method="get" action="{{ url_for('reader').path }}" {{ request_attributes(url_for('reader').path) }} hx-trigger="submit, reader-search">
+        <form id="_reader-search-form" class="search-form" method="get" action="{{ url_for('reader').path }}" {{ request_attributes(url_for('reader').path) }} hx-trigger="submit, reader-search">
           <label class="search-label" for="_reader-search">Search phrases</label>
-          <div class="bar-controls">
-            <input id="_reader-search" class="search" type="search" name="q" value="{{ q }}" placeholder="Search by sound, Hangul, or meaning" autocomplete="off" aria-describedby="_reader-refresh-status _reader-notifications">
-            <input type="hidden" name="group" value="{{ selected_group or '' }}">
-            <input type="hidden" name="page" value="1">
-            <input type="hidden" name="limit" value="{{ limit }}">
-            <button class="search-button" type="submit">Search</button>
-            <button class="search-button" type="button" data-reader-clear>Clear search</button>
-          </div>
-        </form>
-        <form class="refresh-form" method="get" action="{{ url_for('reader').path }}" {{ request_attributes(url_for('reader').path) }}>
-          <input type="hidden" name="q" value="{{ q }}">
+          <input id="_reader-search" class="search" type="search" name="q" value="{{ q }}" placeholder="Search by sound, Hangul, or meaning" autocomplete="off" aria-describedby="_reader-refresh-status _reader-notifications">
           <input type="hidden" name="group" value="{{ selected_group or '' }}">
           <input type="hidden" name="page" value="1">
           <input type="hidden" name="limit" value="{{ limit }}">
-          <input type="hidden" name="refresh" value="true">
-          <button class="refresh-button" type="submit">Refresh words</button>
         </form>
+        <div class="bar-controls">
+          <button class="search-button" type="submit" form="_reader-search-form">Search</button>
+          <button class="search-button" type="button" data-reader-clear>Clear search</button>
+          <form class="refresh-form" method="get" action="{{ url_for('reader').path }}" {{ request_attributes(url_for('reader').path) }}>
+            <input type="hidden" name="q" value="{{ q }}">
+            <input type="hidden" name="group" value="{{ selected_group or '' }}">
+            <input type="hidden" name="page" value="1">
+            <input type="hidden" name="limit" value="{{ limit }}">
+            <input type="hidden" name="refresh" value="true">
+            <button class="refresh-button" type="submit">Refresh words</button>
+          </form>
+        </div>
       </div>
       <nav id="_reader-chips" class="chips" aria-label="Filter by group">
         {{ group_links(groups, group_urls, selected_group) }}

@@ -25,6 +25,10 @@
   --size-gloss: 1.4rem;
   /* Controls body and search text size. */
   --size-body: 1rem;
+  /* Controls the minimum height of search and action controls. */
+  --control-height: 3rem;
+  /* Controls when action buttons wrap with larger text. */
+  --control-min-width: 5rem;
   /* Controls notes, chips, counts, and supporting text. */
   --size-small: 0.85rem;
   /* Controls the vertical space between entries. */
@@ -125,7 +129,14 @@ a:focus-visible,
 
 .bar-controls {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--control-min-width)), 1fr));
   gap: 0.5rem;
+}
+
+.search,
+.search-button,
+.refresh-button {
+  min-height: var(--control-height);
 }
 
 .search {
@@ -162,6 +173,10 @@ a:focus-visible,
   gap: 0.25rem;
 }
 
+.refresh-form {
+  display: grid;
+}
+
 .search-label {
   color: var(--color-ink-soft);
   font-size: var(--size-small);
@@ -169,7 +184,6 @@ a:focus-visible,
 
 .search-button,
 .refresh-button {
-  justify-self: start;
   padding: 0.55rem 0.75rem;
 }
 
@@ -443,11 +457,7 @@ a:focus-visible,
   }
 
   .bar-controls {
-    grid-template-columns: minmax(0, 1fr) max-content;
-  }
-
-  .refresh-button {
-    justify-self: stretch;
+    grid-template-columns: repeat(3, max-content);
   }
 
   .usages {
