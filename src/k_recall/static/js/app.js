@@ -2,16 +2,15 @@ const resultSelector = "#_reader-phrasebook-list";
 const sourceIntents = new WeakMap();
 const requestIntents = new WeakMap();
 // A request that finishes sooner than this never shows the spinner.
-const spinnerDelay = 250;
-// Once shown, the spinner stays this long, so the next request in a burst of
-// typing finds it still turning instead of starting a new one.
-const spinnerMinimum = 600;
+const spinnerDelay = 50;
+// The spinner keeps turning this long after a reply, so a request that starts
+// inside the window keeps it up instead of blinking it off and on.
+const spinnerLinger = 200;
 let generation = 0;
 let typingTimer;
 let highlightTimer;
-let spinnerShowTimer;
-let spinnerHideTimer;
-let spinnerShownAt = 0;
+let spinnerShowTimer = 0;
+let spinnerHideTimer = 0;
 let isComposing = false;
 let lastAddress = window.location.href;
 
@@ -22,8 +21,9 @@ const notifications = () => document.querySelector("#_reader-notifications");
 const pendingIndicator = () => document.querySelector("#_reader-pending");
 
 function showSpinner() {
+  // setPending reads spinnerShowTimer to tell an armed delay from an expired one.
+  spinnerShowTimer = 0;
   pendingIndicator()?.classList.add("is-pending");
-  spinnerShownAt = performance.now();
 }
 
 function hideSpinner() {
@@ -32,21 +32,21 @@ function hideSpinner() {
 
 function setPending(isPending) {
   results()?.setAttribute("aria-busy", String(isPending));
-  window.clearTimeout(spinnerShowTimer);
-  window.clearTimeout(spinnerHideTimer);
   const indicator = pendingIndicator();
   if (!indicator) return;
-  const isShowing = indicator.classList.contains("is-pending");
-  // A request that starts while the spinner shows leaves it turning untouched.
-  if (isPending && isShowing) return;
+  window.clearTimeout(spinnerHideTimer);
   if (isPending) {
+    // Every keystroke calls this again. Neither a turning spinner nor an armed
+    // spinnerShowTimer restarts, so typing cannot push the first turn back.
+    if (indicator.classList.contains("is-pending") || spinnerShowTimer) return;
     spinnerShowTimer = window.setTimeout(showSpinner, spinnerDelay);
     return;
   }
-  if (!isShowing) return;
-  const remaining = spinnerMinimum - (performance.now() - spinnerShownAt);
-  if (remaining <= 0) hideSpinner();
-  else spinnerHideTimer = window.setTimeout(hideSpinner, remaining);
+  window.clearTimeout(spinnerShowTimer);
+  spinnerShowTimer = 0;
+  if (indicator.classList.contains("is-pending")) {
+    spinnerHideTimer = window.setTimeout(hideSpinner, spinnerLinger);
+  }
 }
 
 function beginIntent(historyMode = "push") {
