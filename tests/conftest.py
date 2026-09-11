@@ -74,6 +74,14 @@ def migrated_database(
     database_urls: tuple[str, str], migration_config: Config
 ) -> Iterator[None]:
     validate_test_database_url(*database_urls)
+    engine = create_engine(as_sync_url(database_urls[1]))
+    try:
+        with engine.connect() as connection:
+            version = connection.scalar(text("SHOW server_version_num"))
+            if not isinstance(version, str) or not 180_000 <= int(version) < 190_000:
+                pytest.fail("tests require a PostgreSQL 18 server before migrations")
+    finally:
+        engine.dispose()
     command.downgrade(migration_config, "base")
     command.upgrade(migration_config, "head")
     yield

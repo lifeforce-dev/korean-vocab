@@ -29,7 +29,7 @@ __all__ = [
     "main",
 ]
 
-POSTGRES_MAJOR: Final = 16
+POSTGRES_MAJOR: Final = 18
 DEFAULT_PORT: Final = 55_432
 DATABASE_USER: Final = "k_recall"
 DATABASE_NAMES: Final = ("k_recall_dev", "k_recall_test")
@@ -80,12 +80,26 @@ class LocalDatabaseManager:
 
     def init(self) -> None:
         """Initialize, start, and create both project databases without resets."""
-        self._verify_postgres_version()
         self._reject_symlink_components(self._paths.project_root, self._paths.data_dir)
         marker = self._read_marker()
         if self._paths.data_dir.exists() and marker is None:
             raise LocalDatabaseError("refusing an unmarked existing data directory")
 
+        has_cluster = False
+        if marker is not None:
+            self._validate_marker(marker)
+            self._validate_password_file()
+            state = marker.get("state")
+            if not isinstance(state, str) or state not in {
+                "initializing",
+                "initialized",
+            }:
+                raise LocalDatabaseError("the cluster ownership marker is invalid")
+            has_cluster = self._validate_data_version(
+                allow_missing=state == "initializing"
+            )
+
+        binary_dir = self._verify_postgres_version()
         if marker is None:
             if self._port_has_server():
                 raise LocalDatabaseError(
@@ -95,31 +109,17 @@ class LocalDatabaseManager:
             password = secrets.token_urlsafe(32)
             self._write_protected(self._paths.password_file, f"{password}\n")
             self._write_marker("initializing")
-            self._initialize_cluster()
+            self._initialize_cluster(binary_dir)
             self._write_marker("initialized")
         else:
-            self._validate_marker(marker)
-            self._validate_password_file()
             state = marker.get("state")
-            if not isinstance(state, str) or state not in {
-                "initializing",
-                "initialized",
-            }:
-                raise LocalDatabaseError("the cluster ownership marker is invalid")
-
-            has_cluster = (self._paths.data_dir / "PG_VERSION").is_file()
             if state == "initializing" and not has_cluster:
                 if self._port_has_server():
                     raise LocalDatabaseError(
                         f"port {self._port} is already in use; choose --port"
                     )
-                self._initialize_cluster()
+                self._initialize_cluster(binary_dir)
                 self._write_marker("initialized")
-            elif not has_cluster:
-                raise LocalDatabaseError(
-                    "marked initialization is incomplete; inspect the retained "
-                    "data directory"
-                )
             elif state == "initializing":
                 self._write_marker("initialized")
 
@@ -129,16 +129,15 @@ class LocalDatabaseManager:
 
     def start(self) -> None:
         """Start the marked cluster on its recorded loopback port."""
-        self._verify_postgres_version()
-        marker = self._require_initialized_marker()
-        self._validate_marker(marker)
-        if self._is_running():
+        self._require_initialized_marker()
+        binary_dir = self._verify_postgres_version()
+        if self._is_running(binary_dir):
             return
         if self._port_has_server():
             raise LocalDatabaseError(f"port {self._port} is already in use")
         self._run(
             [
-                self._binary("pg_ctl"),
+                str(binary_dir / "pg_ctl"),
                 "-D",
                 str(self._paths.data_dir),
                 "-l",
@@ -153,19 +152,19 @@ class LocalDatabaseManager:
 
     def status(self) -> bool:
         """Return whether the marked project cluster is running."""
-        marker = self._require_initialized_marker()
-        self._validate_marker(marker)
-        return self._is_running()
+        self._require_initialized_marker()
+        binary_dir = self._verify_postgres_version()
+        return self._is_running(binary_dir)
 
     def stop(self) -> None:
         """Stop only the cluster whose marker matches this project and port."""
-        marker = self._require_initialized_marker()
-        self._validate_marker(marker)
-        if not self._is_running():
+        self._require_initialized_marker()
+        binary_dir = self._verify_postgres_version()
+        if not self._is_running(binary_dir):
             return
         self._run(
             [
-                self._binary("pg_ctl"),
+                str(binary_dir / "pg_ctl"),
                 "-D",
                 str(self._paths.data_dir),
                 "stop",
@@ -176,7 +175,7 @@ class LocalDatabaseManager:
             "PostgreSQL failed to stop",
         )
 
-    def _initialize_cluster(self) -> None:
+    def _initialize_cluster(self, binary_dir: Path) -> None:
         if self._paths.data_dir.exists() and (
             not self._paths.data_dir.is_dir() or any(self._paths.data_dir.iterdir())
         ):
@@ -186,7 +185,7 @@ class LocalDatabaseManager:
             )
         self._run(
             [
-                self._binary("initdb"),
+                str(binary_dir / "initdb"),
                 "-D",
                 str(self._paths.data_dir),
                 "--username",
@@ -204,6 +203,7 @@ class LocalDatabaseManager:
             ],
             "PostgreSQL initialization failed; partial state was retained",
         )
+        self._validate_data_version()
 
     def _validate_password_file(self) -> None:
         self._reject_symlink_file(self._paths.password_file)
@@ -284,21 +284,53 @@ class LocalDatabaseManager:
         expected = {
             "project_root": str(self._paths.project_root),
             "data_dir": str(self._paths.data_dir),
-            "postgres_major": POSTGRES_MAJOR,
             "port": self._port,
         }
         if any(marker.get(key) != value for key, value in expected.items()):
             raise LocalDatabaseError("the cluster ownership marker does not match")
+        if marker.get("postgres_major") != POSTGRES_MAJOR:
+            raise LocalDatabaseError(
+                f"the ownership marker must record PostgreSQL {POSTGRES_MAJOR}; "
+                "major versions require a separately planned migration"
+            )
 
-    def _require_initialized_marker(self) -> dict[str, object]:
+    def _require_initialized_marker(self) -> None:
+        self._reject_symlink_components(self._paths.project_root, self._paths.data_dir)
         marker = self._read_marker()
         if marker is None or marker.get("state") != "initialized":
             raise LocalDatabaseError("refusing to operate on an unmarked cluster")
-        if not (self._paths.data_dir / "PG_VERSION").is_file():
+        self._validate_marker(marker)
+        self._validate_data_version()
+
+    def _validate_data_version(self, *, allow_missing: bool = False) -> bool:
+        version_file = self._paths.data_dir / "PG_VERSION"
+        failure = (
+            "PG_VERSION must be a readable regular file containing a PostgreSQL "
+            "major version; "
+            "inspect the retained data directory"
+        )
+        try:
+            metadata = version_file.lstat()
+        except FileNotFoundError as error:
+            if allow_missing:
+                return False
+            raise LocalDatabaseError(failure) from error
+        except OSError as error:
+            raise LocalDatabaseError(failure) from error
+        if not stat.S_ISREG(metadata.st_mode):
+            raise LocalDatabaseError(failure)
+        try:
+            version = version_file.read_text(encoding="ascii")
+        except (OSError, UnicodeError) as error:
+            raise LocalDatabaseError(failure) from error
+        if re.fullmatch(r"[0-9]+\n?", version) is None:
+            raise LocalDatabaseError(failure)
+        if version.removesuffix("\n") != str(POSTGRES_MAJOR):
             raise LocalDatabaseError(
-                "the marked PostgreSQL data directory is incomplete"
+                f"PG_VERSION must record PostgreSQL {POSTGRES_MAJOR}; "
+                "major versions require a separately planned migration"
             )
-        return marker
+        return True
 
     def _write_marker(self, state: str) -> None:
         marker = {
@@ -313,22 +345,48 @@ class LocalDatabaseManager:
             f"{json.dumps(marker, sort_keys=True)}\n",
         )
 
-    def _verify_postgres_version(self) -> None:
-        result = subprocess.run(
-            [self._binary("pg_ctl"), "--version"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        match = re.search(r"PostgreSQL\) (\d+)\.", result.stdout)
-        if result.returncode != 0 or match is None:
-            raise LocalDatabaseError("could not determine the PostgreSQL version")
-        if int(match.group(1)) != POSTGRES_MAJOR:
-            raise LocalDatabaseError(f"PostgreSQL {POSTGRES_MAJOR} is required")
+    def _verify_postgres_version(self) -> Path:
+        executable = shutil.which("pg_ctl")
+        if executable is None:
+            raise LocalDatabaseError("required PostgreSQL binary is missing: pg_ctl")
+        try:
+            binary_dir = Path(executable).resolve(strict=True).parent
+        except OSError as error:
+            raise LocalDatabaseError("could not resolve PostgreSQL pg_ctl") from error
+        for name in ("pg_ctl", "initdb", "postgres"):
+            binary = binary_dir / name
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                raise LocalDatabaseError(
+                    f"required PostgreSQL binary is missing or not executable: {name}; "
+                    f"put the complete PostgreSQL {POSTGRES_MAJOR} bin directory "
+                    "first on PATH"
+                )
+            try:
+                result = subprocess.run(
+                    [str(binary), "--version"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+            except (OSError, UnicodeError) as error:
+                raise LocalDatabaseError(
+                    f"could not determine the PostgreSQL version for {name}"
+                ) from error
+            match = re.search(r"PostgreSQL\) ([0-9]+)\.", result.stdout)
+            if result.returncode != 0 or match is None:
+                raise LocalDatabaseError(
+                    f"could not determine the PostgreSQL version for {name}"
+                )
+            if match.group(1) != str(POSTGRES_MAJOR):
+                raise LocalDatabaseError(
+                    f"PostgreSQL {POSTGRES_MAJOR} is required for {name}; "
+                    "put its complete bin directory first on PATH"
+                )
+        return binary_dir
 
-    def _is_running(self) -> bool:
+    def _is_running(self, binary_dir: Path) -> bool:
         result = subprocess.run(
-            [self._binary("pg_ctl"), "-D", str(self._paths.data_dir), "status"],
+            [str(binary_dir / "pg_ctl"), "-D", str(self._paths.data_dir), "status"],
             check=False,
             capture_output=True,
             text=True,
@@ -362,13 +420,6 @@ class LocalDatabaseManager:
     def _reject_symlink_file(path: Path) -> None:
         if path.is_symlink():
             raise LocalDatabaseError(f"refusing symlink destination: {path.name}")
-
-    @staticmethod
-    def _binary(name: str) -> str:
-        executable = shutil.which(name)
-        if executable is None:
-            raise LocalDatabaseError(f"required PostgreSQL binary is missing: {name}")
-        return executable
 
     @staticmethod
     def _run(command: list[str], failure_message: str) -> None:

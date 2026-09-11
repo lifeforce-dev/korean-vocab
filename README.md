@@ -6,7 +6,25 @@ The owner can validate, publish, inspect history, and restore through the JSON A
 
 ## Local setup
 
-Python 3.13 and PostgreSQL 16 binaries must be on `PATH`. The local command
+Python 3.13 and the complete PostgreSQL 18 bin directory must be on `PATH`.
+Put that directory first so `pg_ctl`, `initdb`, and `postgres` come from the
+same installation. On macOS with Homebrew PostgreSQL 18 already installed,
+run this from the repository root before setup:
+
+```sh
+export PATH="$(brew --prefix postgresql@18)/bin:$PATH"
+pg_ctl --version
+initdb --version
+postgres --version
+```
+Validated: 2026-09-10, IR-jrsanders-ML, zsh 5.9 (PostgreSQL 18.6)
+
+Updating the app does not upgrade an existing PostgreSQL 16 data directory.
+The local commands preserve it and refuse to operate on it. Plan a separate
+backed-up engine migration before reusing its data. See the
+[PostgreSQL 18 baseline](docs/postgresql18.md) for local and Render requirements.
+
+For a fresh setup, run the following from the repository root. The local command
 creates a marked cluster under `.local/postgres`, listens only on
 `127.0.0.1:55432`, and creates `k_recall_dev` plus `k_recall_test`. It does not
 operate on another PostgreSQL service, including a service on port 5432.
@@ -44,8 +62,9 @@ Browser Find and print operate on the phrases in the loaded page only. Use
 **Refresh words** to request the current revision without reloading the page.
 
 The generated `.env` and `.local` files are ignored and use owner-only file
-permissions. `k-recall-local init` leaves the cluster running and is safe to
-repeat. It preserves the existing password, databases, `.env`, and corpus.
+permissions. `k-recall-local init` leaves a PostgreSQL 18 cluster running and is
+safe to repeat for that cluster. It preserves the existing password, databases,
+`.env`, and corpus.
 
 ```sh
 k-recall-local status
@@ -171,7 +190,8 @@ the window permits another attempt. A process restart clears the in-memory limit
 
 Tests require the generated `DATABASE_URL` and `TEST_DATABASE_URL`. They refuse
 to clean a database unless both URLs use the same endpoint and credentials and
-the test database is exactly `k_recall_test`.
+the test database is exactly `k_recall_test`. Before any migration or cleanup,
+the fixture also requires the target server to be PostgreSQL 18.
 
 ```sh
 source .venv/bin/activate

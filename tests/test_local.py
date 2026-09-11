@@ -2,11 +2,14 @@
 
 import json
 import os
+import shutil
 import socket
 import stat
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
+import psycopg2
 import pytest
 from dotenv import dotenv_values
 from pydantic import SecretStr
@@ -122,7 +125,7 @@ def test_manager_rejects_data_directory_symlink(tmp_path: Path) -> None:
 def test_manager_rejects_symlink_marker(tmp_path: Path) -> None:
     data_dir = tmp_path / "postgres"
     data_dir.mkdir()
-    (data_dir / "PG_VERSION").write_text("16\n", encoding="utf-8")
+    (data_dir / "PG_VERSION").write_text("18\n", encoding="utf-8")
     marker = tmp_path / ".postgres.k-recall-owner.json"
     marker.symlink_to(tmp_path / "missing")
     manager = LocalDatabaseManager(tmp_path, data_dir, 55_432)
@@ -142,6 +145,318 @@ def test_init_refuses_non_postgres_port_listener_before_writing(tmp_path: Path) 
             manager.init()
 
     assert not (tmp_path / "postgres").exists()
+
+
+@pytest.mark.parametrize(
+    ("operation", "has_cluster"),
+    [
+        ("init", False),
+        ("init", True),
+        ("start", True),
+        ("status", True),
+        ("stop", True),
+    ],
+)
+@pytest.mark.parametrize("binary_name", ["pg_ctl", "initdb", "postgres"])
+@pytest.mark.parametrize(
+    "failure",
+    ["missing", "not_executable", "old", "future", "invalid", "failed", "unreadable"],
+)
+def test_lifecycle_refuses_invalid_tools_without_modification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    has_cluster: bool,
+    binary_name: str,
+    failure: str,
+) -> None:
+    port = _available_port()
+    manager = (
+        _marked_manager(tmp_path, port)
+        if has_cluster
+        else LocalDatabaseManager(tmp_path, tmp_path / "postgres", port)
+    )
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    for name in ("pg_ctl", "initdb", "postgres"):
+        binary = binary_dir / name
+        binary.write_bytes(b"fake executable")
+        binary.chmod(0o700)
+    if failure == "missing":
+        (binary_dir / binary_name).unlink()
+    elif failure == "not_executable":
+        (binary_dir / binary_name).chmod(0o600)
+    monkeypatch.setenv("PATH", str(binary_dir))
+
+    def run_version(
+        command: list[str], *, check: bool, capture_output: bool, text: bool
+    ) -> subprocess.CompletedProcess[str]:
+        assert command[1:] == ["--version"], "refused tools must not operate on data"
+        name = Path(command[0]).name
+        output = f"{name} (PostgreSQL) 18.6\n"
+        returncode = 0
+        if name == binary_name:
+            if failure == "old":
+                output = f"{name} (PostgreSQL) 16.15\n"
+            elif failure == "future":
+                output = f"{name} (PostgreSQL) 19.0\n"
+            elif failure == "invalid":
+                output = "private-version-output"
+            elif failure == "failed":
+                returncode = 1
+            elif failure == "unreadable":
+                raise OSError("private-execution-detail")
+        return subprocess.CompletedProcess(
+            command, returncode, output, "private-stderr"
+        )
+
+    monkeypatch.setattr(subprocess, "run", run_version)
+    retained = _snapshot_files(tmp_path)
+
+    with pytest.raises(LocalDatabaseError, match="PostgreSQL") as caught:
+        _operate(manager, operation)
+
+    assert "private" not in str(caught.value)
+    assert _snapshot_files(tmp_path) == retained
+
+
+@pytest.mark.parametrize(
+    ("operation", "state"),
+    [
+        ("init", "initializing"),
+        ("init", "initialized"),
+        ("start", "initialized"),
+        ("status", "initialized"),
+        ("stop", "initialized"),
+    ],
+)
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "old_marker",
+        "old_cluster",
+        "old_data",
+        "future_data",
+        "empty",
+        "malformed",
+        "non_ascii",
+        "symlink",
+        "dangling_symlink",
+        "directory",
+        "unreadable",
+    ],
+)
+def test_lifecycle_refuses_invalid_data_without_process_actions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    state: str,
+    failure: str,
+) -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        manager = _marked_manager(
+            tmp_path,
+            port,
+            state=state,
+            major=16 if failure in {"old_marker", "old_cluster"} else 18,
+        )
+        version_file = tmp_path / "postgres/PG_VERSION"
+        versions = {
+            "old_cluster": b"16\n",
+            "old_data": b"16\n",
+            "future_data": b"19\n",
+            "empty": b"",
+            "malformed": b"18.6\n",
+            "non_ascii": b"\xff\n",
+        }
+        if failure in versions:
+            version_file.write_bytes(versions[failure])
+        elif failure in {"symlink", "dangling_symlink", "directory"}:
+            version_file.unlink()
+            if failure == "directory":
+                version_file.mkdir()
+            else:
+                target = tmp_path / "retained-version"
+                if failure == "symlink":
+                    target.write_bytes(b"18\n")
+                version_file.symlink_to(target)
+        elif failure == "unreadable":
+            original_read_text = Path.read_text
+
+            def read_text(
+                path: Path,
+                encoding: str | None = None,
+                errors: str | None = None,
+                newline: str | None = None,
+            ) -> str:
+                if path == version_file:
+                    raise PermissionError("private-filesystem-detail")
+                return original_read_text(path, encoding, errors, newline)
+
+            monkeypatch.setattr(Path, "read_text", read_text)
+
+        def refuse_process(
+            command: list[str], *, check: bool, capture_output: bool, text: bool
+        ) -> subprocess.CompletedProcess[str]:
+            pytest.fail("invalid cluster metadata must fail before process execution")
+
+        monkeypatch.setattr(subprocess, "run", refuse_process)
+        retained = _snapshot_files(tmp_path)
+
+        with pytest.raises(LocalDatabaseError) as caught:
+            _operate(manager, operation)
+
+        message = str(caught.value)
+        assert "private" not in message
+        if failure in {"old_marker", "old_cluster", "old_data", "future_data"}:
+            assert "separately planned migration" in message
+        else:
+            assert "PG_VERSION" in message
+        assert _snapshot_files(tmp_path) == retained
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+
+
+@pytest.mark.parametrize("operation", ["init", "start", "status", "stop"])
+def test_initialized_cluster_requires_pg_version(
+    tmp_path: Path, operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _marked_manager(tmp_path, _available_port())
+    (tmp_path / "postgres/PG_VERSION").unlink()
+    retained = _snapshot_files(tmp_path)
+    monkeypatch.setenv("PATH", "")
+
+    with pytest.raises(LocalDatabaseError, match="PG_VERSION"):
+        _operate(manager, operation)
+
+    assert _snapshot_files(tmp_path) == retained
+
+
+def test_postgresql18_lifecycle_uses_resolved_siblings_under_mixed_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pg_ctl = shutil.which("pg_ctl")
+    assert pg_ctl is not None
+    other_bin = tmp_path / "other-bin"
+    other_bin.mkdir()
+    for name in ("initdb", "postgres"):
+        binary = other_bin / name
+        binary.write_bytes(b"must not execute an unrelated PATH binary")
+        binary.chmod(0o700)
+    launcher = tmp_path / "launcher"
+    launcher.mkdir()
+    (launcher / "pg_ctl").symlink_to(Path(pg_ctl).resolve())
+    monkeypatch.setenv("PATH", f"{other_bin}:{launcher}:{os.environ['PATH']}")
+    port = _available_port()
+    assert port not in {5432, 55_432}
+    manager = LocalDatabaseManager(tmp_path, tmp_path / "postgres", port)
+
+    try:
+        manager.init()
+        settings = dotenv_values(tmp_path / ".env")
+        database_url = settings["DATABASE_URL"]
+        assert database_url is not None
+        with (
+            closing(psycopg2.connect(database_url)) as connection,
+            connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SHOW server_version_num")
+            version = cursor.fetchone()
+            assert version is not None and 180_000 <= int(version[0]) < 190_000
+            cursor.execute(
+                "SELECT datcollate, datctype FROM pg_database "
+                "WHERE datname = current_database()"
+            )
+            assert cursor.fetchone() == ("C", "C")
+            for setting, expected in {
+                "server_encoding": "UTF8",
+                "data_checksums": "on",
+                "listen_addresses": "127.0.0.1",
+                "password_encryption": "scram-sha-256",
+            }.items():
+                cursor.execute("SELECT current_setting(%s)", (setting,))
+                assert cursor.fetchone() == (expected,)
+            cursor.execute("SELECT DISTINCT auth_method FROM pg_hba_file_rules")
+            assert cursor.fetchall() == [("scram-sha-256",)]
+            cursor.execute("CREATE TABLE retained_value (value text NOT NULL)")
+            cursor.execute(
+                "INSERT INTO retained_value VALUES (%s)", ("retained across restart",)
+            )
+        retained = {
+            name: (tmp_path / name).read_bytes()
+            for name in (".env", ".postgres.password", ".postgres.k-recall-owner.json")
+        }
+        manager.stop()
+        assert manager.status() is False
+        manager.start()
+        manager.init()
+        assert manager.status() is True
+        with (
+            closing(psycopg2.connect(database_url)) as connection,
+            connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute("SELECT value FROM retained_value")
+            assert cursor.fetchall() == [("retained across restart",)]
+        assert {name: (tmp_path / name).read_bytes() for name in retained} == retained
+    finally:
+        if (tmp_path / "postgres/PG_VERSION").is_file():
+            manager.stop()
+    assert manager.status() is False
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=1)
+
+
+def _marked_manager(
+    project: Path, port: int, *, state: str = "initialized", major: int = 18
+) -> LocalDatabaseManager:
+    data_dir = project / "postgres"
+    data_dir.mkdir()
+    (data_dir / "PG_VERSION").write_bytes(b"18\n")
+    (data_dir / "retained-data").write_bytes(b"retained database contents")
+    marker = {
+        "project_root": str(project.resolve()),
+        "data_dir": str(data_dir.resolve()),
+        "postgres_major": major,
+        "port": port,
+        "state": state,
+    }
+    (project / ".postgres.k-recall-owner.json").write_text(
+        f"{json.dumps(marker)}\n", encoding="utf-8"
+    )
+    for name in (".env", ".postgres.password", "postgres.log"):
+        path = project / name
+        path.write_bytes(b"retained private bytes\n")
+        path.chmod(0o600)
+    return LocalDatabaseManager(project, data_dir, port)
+
+
+def _snapshot_files(root: Path) -> dict[str, tuple[int, bytes | str | None]]:
+    result: dict[str, tuple[int, bytes | str | None]] = {}
+    for path in root.rglob("*"):
+        mode = path.lstat().st_mode
+        content = (
+            str(path.readlink())
+            if stat.S_ISLNK(mode)
+            else path.read_bytes()
+            if stat.S_ISREG(mode)
+            else None
+        )
+        result[str(path.relative_to(root))] = (mode, content)
+    return result
+
+
+def _operate(manager: LocalDatabaseManager, operation: str) -> bool | None:
+    return {
+        "init": manager.init,
+        "start": manager.start,
+        "status": manager.status,
+        "stop": manager.stop,
+    }[operation]()
 
 
 @pytest.mark.parametrize("leave_empty_data_dir", [False, True])
@@ -276,14 +591,19 @@ def _interrupt_initdb(
     monkeypatch: pytest.MonkeyPatch,
     leave_empty_data_dir: bool,
 ) -> None:
-    def fail_initdb(command: list[str], failure_message: str) -> None:
-        assert Path(command[0]).name == "initdb"
+    run = subprocess.run
+
+    def fail_initdb(
+        command: list[str], *, check: bool, capture_output: bool, text: bool
+    ) -> subprocess.CompletedProcess[str]:
+        if Path(command[0]).name != "initdb" or command[1:] == ["--version"]:
+            return run(command, check=check, capture_output=capture_output, text=text)
         if leave_empty_data_dir:
             data_dir.mkdir()
-        raise LocalDatabaseError(failure_message)
+        return subprocess.CompletedProcess(command, 1, "", "interrupted initdb")
 
     with monkeypatch.context() as patch:
-        patch.setattr(LocalDatabaseManager, "_run", staticmethod(fail_initdb))
+        patch.setattr(subprocess, "run", fail_initdb)
         with pytest.raises(LocalDatabaseError, match="partial state was retained"):
             manager.init()
 
