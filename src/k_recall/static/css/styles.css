@@ -277,8 +277,7 @@ a:focus-visible,
   animation-play-state: running;
 }
 
-/* Read by screen readers, and shown in place of the spinner when the reader
-   asks for reduced motion. */
+/* Read by screen readers only; the spinner carries the visible state. */
 .pending-label {
   position: absolute;
   width: 1px;
@@ -523,21 +522,5 @@ a:focus-visible,
   .entry.is-highlighted {
     background-color: var(--color-highlight);
     animation: none;
-  }
-
-  .pending {
-    transition: none;
-  }
-
-  .pending-spinner {
-    display: none;
-  }
-
-  .pending-label {
-    position: static;
-    width: auto;
-    height: auto;
-    overflow: visible;
-    clip-path: none;
   }
 }
