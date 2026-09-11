@@ -37,6 +37,12 @@
   --gap-tier: 1rem;
   /* Controls the colored edge on each entry. */
   --edge-width: 3px;
+  /* Controls the loading spinner diameter. */
+  --spinner-size: 1.125rem;
+  /* Controls the loading spinner ring thickness. */
+  --spinner-thickness: 2px;
+  /* Controls how long the loading spinner takes to complete one turn. */
+  --spinner-turn: 0.7s;
   /* Keeps linked entries below the measured sticky bar. */
   --bar-height: 0px;
 }
@@ -198,7 +204,7 @@ a:focus-visible,
 
 .htmx-request.htmx-indicator,
 .htmx-indicator.is-pending {
-  display: inline;
+  display: inline-flex;
 }
 
 .chips {
@@ -236,14 +242,42 @@ a:focus-visible,
   color: inherit;
 }
 
+/* Keeps one text line of height at all times so showing the spinner cannot
+   change the sticky bar height and push the entry list down. */
 .refresh-status {
+  display: flex;
+  align-items: center;
+  min-height: 1.5em;
   margin: 0;
   color: var(--color-accent);
   font-size: var(--size-small);
 }
 
-.refresh-status:empty {
-  display: none;
+.pending {
+  align-items: center;
+  gap: 0.5rem;
+  animation: pending-fade 160ms ease-out;
+}
+
+.pending-spinner {
+  width: var(--spinner-size);
+  height: var(--spinner-size);
+  border: var(--spinner-thickness) solid var(--color-rule);
+  border-top-color: var(--color-accent);
+  border-right-color: var(--color-accent);
+  border-radius: 50%;
+  animation: pending-spin var(--spinner-turn) linear infinite;
+}
+
+/* Read by screen readers, and shown in place of the spinner when the reader
+   asks for reduced motion. */
+.pending-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .list {
@@ -440,6 +474,22 @@ a:focus-visible,
   animation: entry-highlight 1.6s ease-out;
 }
 
+@keyframes pending-spin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@keyframes pending-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
 @keyframes entry-highlight {
   from {
     background-color: var(--color-highlight);
@@ -475,5 +525,21 @@ a:focus-visible,
   .entry.is-highlighted {
     background-color: var(--color-highlight);
     animation: none;
+  }
+
+  .pending {
+    animation: none;
+  }
+
+  .pending-spinner {
+    display: none;
+  }
+
+  .pending-label {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
   }
 }
