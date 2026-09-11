@@ -1,9 +1,17 @@
 const resultSelector = "#_reader-phrasebook-list";
 const sourceIntents = new WeakMap();
 const requestIntents = new WeakMap();
+// A request that finishes sooner than this never shows the spinner.
+const spinnerDelay = 250;
+// Once shown, the spinner stays this long, so the next request in a burst of
+// typing finds it still turning instead of starting a new one.
+const spinnerMinimum = 600;
 let generation = 0;
 let typingTimer;
 let highlightTimer;
+let spinnerShowTimer;
+let spinnerHideTimer;
+let spinnerShownAt = 0;
 let isComposing = false;
 let lastAddress = window.location.href;
 
@@ -11,10 +19,34 @@ const results = () => document.querySelector(resultSelector);
 const search = () => document.querySelector("#_reader-search");
 const controls = () => document.querySelector("#_reader-phrasebook");
 const notifications = () => document.querySelector("#_reader-notifications");
+const pendingIndicator = () => document.querySelector("#_reader-pending");
+
+function showSpinner() {
+  pendingIndicator()?.classList.add("is-pending");
+  spinnerShownAt = performance.now();
+}
+
+function hideSpinner() {
+  pendingIndicator()?.classList.remove("is-pending");
+}
 
 function setPending(isPending) {
   results()?.setAttribute("aria-busy", String(isPending));
-  document.querySelector("#_reader-pending")?.classList.toggle("is-pending", isPending);
+  window.clearTimeout(spinnerShowTimer);
+  window.clearTimeout(spinnerHideTimer);
+  const indicator = pendingIndicator();
+  if (!indicator) return;
+  const isShowing = indicator.classList.contains("is-pending");
+  // A request that starts while the spinner shows leaves it turning untouched.
+  if (isPending && isShowing) return;
+  if (isPending) {
+    spinnerShowTimer = window.setTimeout(showSpinner, spinnerDelay);
+    return;
+  }
+  if (!isShowing) return;
+  const remaining = spinnerMinimum - (performance.now() - spinnerShownAt);
+  if (remaining <= 0) hideSpinner();
+  else spinnerHideTimer = window.setTimeout(hideSpinner, remaining);
 }
 
 function beginIntent(historyMode = "push") {

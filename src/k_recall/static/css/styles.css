@@ -198,15 +198,6 @@ a:focus-visible,
   cursor: wait;
 }
 
-.htmx-indicator {
-  display: none;
-}
-
-.htmx-request.htmx-indicator,
-.htmx-indicator.is-pending {
-  display: inline-flex;
-}
-
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -253,10 +244,21 @@ a:focus-visible,
   font-size: var(--size-small);
 }
 
+/* Toggling display would restart the spin on every request, so visibility and
+   opacity hide the indicator instead. */
 .pending {
+  display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  animation: pending-fade 160ms ease-out;
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 160ms ease-out, visibility 0s linear 160ms;
+}
+
+.pending.is-pending {
+  visibility: visible;
+  opacity: 1;
+  transition-delay: 0s;
 }
 
 .pending-spinner {
@@ -267,6 +269,12 @@ a:focus-visible,
   border-right-color: var(--color-accent);
   border-radius: 50%;
   animation: pending-spin var(--spinner-turn) linear infinite;
+  /* Resumes at the angle it paused on, so a new request continues the turn. */
+  animation-play-state: paused;
+}
+
+.pending.is-pending .pending-spinner {
+  animation-play-state: running;
 }
 
 /* Read by screen readers, and shown in place of the spinner when the reader
@@ -480,16 +488,6 @@ a:focus-visible,
   }
 }
 
-@keyframes pending-fade {
-  from {
-    opacity: 0;
-  }
-
-  to {
-    opacity: 1;
-  }
-}
-
 @keyframes entry-highlight {
   from {
     background-color: var(--color-highlight);
@@ -528,7 +526,7 @@ a:focus-visible,
   }
 
   .pending {
-    animation: none;
+    transition: none;
   }
 
   .pending-spinner {

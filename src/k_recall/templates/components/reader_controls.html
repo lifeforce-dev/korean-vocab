@@ -1,5 +1,5 @@
 {% macro request_attributes(url) -%}
-hx-get="{{ url }}" hx-target="#_reader-phrasebook-list" hx-swap="outerHTML swap:0 settle:0" hx-sync="#_reader-page:replace" hx-indicator="#_reader-pending"
+hx-get="{{ url }}" hx-target="#_reader-phrasebook-list" hx-swap="outerHTML swap:0 settle:0" hx-sync="#_reader-page:replace"
 {%- endmacro %}
 
 {% macro group_links(groups, group_urls, selected_group) -%}
