@@ -43,6 +43,9 @@ pronunciation or word origins.
 - Use `aside` for something the translation cannot show: who you are speaking
   to, an understood subject, a gesture, or how a rising voice changes the intent.
   Leave it out when the label and translation already explain the example.
+- Set a usage's `focus` to the exact text that should receive color when the
+  headword changes form or would match unrelated letters. This matters for
+  particles, endings, and contractions. Every selection must occur in `example`.
 - Keep `notes.breakdown` short: meaningful parts, plain English meanings, and
   only the grammar needed to understand the spoken form. Use `notes.tone` for
   what delivery changes or how the phrase may sound to the listener. Use
@@ -54,8 +57,14 @@ pronunciation or word origins.
 
 Keep different Korean words in separate entries when they merely share an
 English translation. Related uses of the same Korean word can share an entry.
-Group by meaning, reusing suitable existing groups. Put a shared English search
-term in each relevant `gloss` or example translation so search finds them all.
+Reuse the small set of broad `group` categories shown as buttons. Keep
+Connecting thoughts as a main category alongside word types and expressions.
+Put narrower topics such as greetings, health, pointing, or fruit in `tags`;
+they are searchable subcategories and do not need their own buttons. Preserve
+useful former category names as tags when consolidating groups. Use `heardAs`
+for sound spellings and `gloss` for meaning, keeping topic labels in `tags`.
+Put a shared English meaning in each relevant `gloss` or example translation
+so an ambiguous search such as "cold" can find every applicable entry.
 
 Before publishing, read each changed entry as a learner: can you tell when to
 say it, how to change politeness, and what each example adds? Remove repeated
