@@ -395,11 +395,8 @@ async def test_refresh_replaces_old_assets_and_restores_word_colors(
             "getComputedStyle(element.parentElement).color"
         )
 
-        async with page.expect_response(
-            lambda response: response.request.is_navigation_request()
-        ):
-            await page.get_by_role("button", name="Refresh words").click()
-        await page.wait_for_load_state()
+        await page.get_by_role("button", name="Refresh words").click()
+        await page.wait_for_url("**refresh=true**", wait_until="load")
 
         assert await target.evaluate(
             "element => getComputedStyle(element).color !== "
