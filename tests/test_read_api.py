@@ -44,6 +44,7 @@ async def test_health_succeeds_before_seed_and_corpus_is_unavailable(
         "ALTER TABLE revision_usage RENAME TO missing_revision_usage",
         "ALTER TABLE revision_reference RENAME TO missing_revision_reference",
         "UPDATE alembic_version SET version_num = '0001'",
+        "UPDATE alembic_version SET version_num = '0003'",
     ],
 )
 async def test_health_requires_every_table_at_current_migration(

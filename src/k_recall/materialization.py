@@ -200,6 +200,7 @@ def _entry_values(revision_id: int, ordinal: int, entry: Entry) -> dict[str, obj
         "hangul": entry.hangul,
         "roman": entry.roman,
         "gloss": entry.gloss,
+        "tags": entry.tags,
         "added": entry.added,
         "unconfirmed": entry.unconfirmed,
         "notes_breakdown": entry.notes.breakdown,
@@ -210,6 +211,11 @@ def _entry_values(revision_id: int, ordinal: int, entry: Entry) -> dict[str, obj
         "normalized_hangul": normalize(entry.hangul),
         "normalized_roman": normalized_roman,
         "normalized_gloss": normalize(entry.gloss),
+        "normalized_tags": (
+            "\n".join(normalize(tag) for tag in entry.tags)
+            if entry.tags is not None
+            else None
+        ),
         "roman_utf16_length": utf16_length(normalized_roman),
     }
 

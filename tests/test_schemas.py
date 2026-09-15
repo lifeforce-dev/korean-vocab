@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from pydantic import ValidationError
 
-from k_recall.schemas import CorpusDocument, PublicationRequest, RestoreRequest, Usage
+from k_recall.schemas import (
+    CorpusDocument,
+    Entry,
+    PublicationRequest,
+    RestoreRequest,
+    Usage,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -194,6 +200,10 @@ def _set_null_unconfirmed(value: JsonObject) -> None:
     _first_entry(value)["unconfirmed"] = None
 
 
+def _set_null_tags(value: JsonObject) -> None:
+    _first_entry(value)["tags"] = None
+
+
 def _set_null_tone(value: JsonObject) -> None:
     _notes(_first_entry(value))["tone"] = None
 
@@ -252,6 +262,7 @@ def test_optional_fields_preserve_omission_false_and_empty_values(
     value = deepcopy(seed_value)
     first_entry = _first_entry(value)
     first_entry["unconfirmed"] = False
+    first_entry["tags"] = []
     _notes(first_entry)["confusable"] = []
     _usages(first_entry)[0]["aside"] = ""
 
@@ -268,7 +279,7 @@ def test_optional_fields_preserve_omission_false_and_empty_values(
 
 @pytest.mark.parametrize(
     "mutation",
-    [_set_null_unconfirmed, _set_null_tone, _set_null_aside],
+    [_set_null_unconfirmed, _set_null_tags, _set_null_tone, _set_null_aside],
 )
 def test_optional_fields_reject_explicit_null(
     seed_value: JsonObject, mutation: Mutation
@@ -278,3 +289,13 @@ def test_optional_fields_reject_explicit_null(
 
     with pytest.raises(ValidationError, match="cannot be null"):
         CorpusDocument.model_validate(value)
+
+
+@pytest.mark.parametrize("tag", [" ", "\t\n", "\u3000"])
+def test_tags_reject_labels_that_would_display_as_blank(
+    seed_value: JsonObject, tag: str
+) -> None:
+    value = {**_first_entry(seed_value), "tags": [tag]}
+
+    with pytest.raises(ValidationError, match="nonblank text"):
+        Entry.model_validate(value)

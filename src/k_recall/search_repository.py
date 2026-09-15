@@ -152,6 +152,9 @@ def _direct_matches(
             ),
         )
         gloss = func.strpos(RevisionEntry.normalized_gloss, bound_query) > 0
+        normalized_tags = func.coalesce(RevisionEntry.normalized_tags, "")
+        tags = func.strpos(normalized_tags, bound_query) > 0
+        meaning = or_(gloss, tags)
         usage = _child_match(
             RevisionUsage,
             or_(*(func.strpos(field, bound_query) > 0 for field in usage_fields)),
@@ -163,10 +166,20 @@ def _direct_matches(
         usage_exact = _child_match(
             RevisionUsage, or_(*(field == bound_query for field in usage_fields))
         )
-        rank = case((spelling, 1), (gloss, 2), (usage, 3), else_=0)
+        tags_exact = (
+            func.strpos(
+                literal("\n") + normalized_tags + literal("\n"),
+                literal("\n") + bound_query + literal("\n"),
+            )
+            > 0
+        )
+        rank = case((spelling, 1), (meaning, 2), (usage, 3), else_=0)
         exact = case(
             (spelling, spelling_exact),
-            (gloss, RevisionEntry.normalized_gloss == bound_query),
+            (
+                meaning,
+                or_(RevisionEntry.normalized_gloss == bound_query, tags_exact),
+            ),
             (usage, usage_exact),
             else_=False,
         )
@@ -253,6 +266,7 @@ async def load_entries(
                     RevisionEntry.hangul,
                     RevisionEntry.roman,
                     RevisionEntry.gloss,
+                    RevisionEntry.tags,
                     RevisionEntry.added,
                     RevisionEntry.unconfirmed,
                     RevisionEntry.notes_breakdown,
@@ -387,6 +401,7 @@ def _display_entry(
             "heardAs": aliases,
             "usages": usages,
             "notes": notes,
+            **({"tags": row.tags} if row.tags is not None else {}),
             **({"unconfirmed": row.unconfirmed} if row.unconfirmed is not None else {}),
         }
     )

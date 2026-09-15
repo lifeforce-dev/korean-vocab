@@ -372,13 +372,15 @@ a:focus-visible,
   line-height: 1.3;
 }
 
-.entry-heard {
+.entry-heard,
+.entry-tags {
   margin: 0.35rem 0 0;
   color: var(--color-ink-soft);
   font-size: var(--size-small);
 }
 
-.entry-heard-label {
+.entry-heard-label,
+.entry-tags-label {
   margin-right: 0.4rem;
   font-weight: 600;
 }

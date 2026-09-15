@@ -19,7 +19,7 @@ __all__ = [
     "lock_revision",
 ]
 
-EXPECTED_ALEMBIC_REVISION = "0003"
+EXPECTED_ALEMBIC_REVISION = "0004"
 
 
 async def lock_published_state(session: AsyncSession) -> PublishedState:

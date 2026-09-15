@@ -27,6 +27,9 @@
     <span class="entry-group">{{ group.name }}</span>
   </div>
   <p class="entry-gloss">{{ entry.gloss }}</p>
+  {% if entry.tags %}
+    <p class="entry-tags"><span class="entry-tags-label">topics</span>{{ entry.tags | join(", ") }}</p>
+  {% endif %}
   <p class="entry-heard"><span class="entry-heard-label">heard as</span>{{ entry.heardAs | join(", ") }}</p>
   <div class="usages">
     {% for usage in entry.usages %}

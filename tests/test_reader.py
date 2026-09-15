@@ -190,6 +190,7 @@ async def test_content_escapes_markup_and_script_endings(
     entry.hangul = "<b>literal headword</b>"
     entry.roman = "</script><script>alert(1)</script>"
     entry.gloss = "<img src=x onerror=alert(2)> *literal*"
+    entry.tags = ["<script>alert(4)</script>"]
     entry.usages[
         0
     ].translation = "before *safe* after </script><script>alert(3)</script>"
@@ -203,7 +204,82 @@ async def test_content_escapes_markup_and_script_endings(
     assert "&lt;img src=x onerror=alert(2)&gt; *literal*" in response.text
     assert "<em>safe</em>" in response.text
     assert "</script><script>alert" not in response.text
+    assert "&lt;script&gt;alert(4)&lt;/script&gt;" in response.text
+    assert "<script>alert(4)</script>" not in response.text
     assert "_reader-phrasebook-snapshot" not in response.text
+
+
+async def test_tag_search_filters_categories_and_tracks_publication_and_restore(
+    api_client: AsyncClient,
+    seeded_revision: int,
+    seed_document: CorpusDocument,
+    owner_headers: dict[str, str],
+) -> None:
+    corpus = seed_document.model_copy(deep=True)
+    corpus.entries[0].tags = ["fruit salad"]
+    corpus.entries[1].tags = ["Food", "Fruit"]
+    corpus.entries[2].tags = ["fr", "uit"]
+    corpus.entries[5].tags = ["fruit"]
+    payload = {
+        "expected_revision": seeded_revision,
+        "corpus": corpus.model_dump(mode="json", exclude_unset=True),
+        "message": "Add searchable topics",
+    }
+    published = await api_client.post(
+        "/api/publishing/publish", headers=owner_headers, json=payload
+    )
+    assert published.status_code == 201
+    tagged_revision = published.json()["revision"]
+
+    found = await api_client.get("/", params={"q": " FRUIT "})
+    assert found.status_code == 200
+    assert _rendered_entry_ids(found.text) == [
+        corpus.entries[index].id for index in (1, 5, 0)
+    ]
+    assert "Food, Fruit" in found.text
+    group = corpus.entries[0].group
+    filtered = await api_client.get("/", params={"q": "fruit", "group": group})
+    assert _rendered_entry_ids(filtered.text) == [
+        corpus.entries[index].id for index in (1, 0)
+    ]
+    partial = await api_client.get("/", params={"q": "fru", "group": group})
+    assert _rendered_entry_ids(partial.text) == [
+        corpus.entries[index].id for index in (0, 1)
+    ]
+    all_in_group = await api_client.get("/", params={"group": group})
+    assert _rendered_entry_ids(all_in_group.text) == [
+        entry.id for entry in corpus.entries if entry.group == group
+    ]
+    stored = await api_client.get("/api/corpus")
+    assert stored.json()["corpus"] == payload["corpus"]
+
+    corpus.entries[1].tags = ["food"]
+    changed = await api_client.post(
+        "/api/publishing/publish",
+        headers=owner_headers,
+        json={
+            **payload,
+            "expected_revision": tagged_revision,
+            "corpus": corpus.model_dump(mode="json", exclude_unset=True),
+        },
+    )
+    assert changed.status_code == 201
+    after_change = await api_client.get("/", params={"q": "fruit", "group": group})
+    assert _rendered_entry_ids(after_change.text) == [corpus.entries[0].id]
+    restored = await api_client.post(
+        "/api/publishing/restore",
+        headers=owner_headers,
+        json={
+            "expected_revision": changed.json()["revision"],
+            "revision": tagged_revision,
+            "message": "Restore topics",
+        },
+    )
+    assert restored.status_code == 201
+    after_restore = await api_client.get("/", params={"q": "fruit", "group": group})
+    assert _rendered_entry_ids(after_restore.text) == [
+        corpus.entries[index].id for index in (1, 0)
+    ]
 
 
 def test_emphasis_preserves_unmatched_asterisks() -> None:

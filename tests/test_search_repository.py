@@ -248,11 +248,13 @@ async def test_loader_preserves_optional_presence_duplicates_and_skinny_labels(
     }
     value["entries"][0]["heardAs"] *= 2
     value["entries"][0]["unconfirmed"] = False
+    value["entries"][0]["tags"] = [" fruit ", "food", "fruit"]
     value["entries"][0]["usages"][0]["aside"] = ""
     value["entries"][0]["usages"][0]["focus"] = [
         value["entries"][0]["usages"][0]["example"]
     ]
     value["entries"][1]["notes"] = {}
+    value["entries"][1]["tags"] = []
     value["entries"][2]["notes"] = {"related": [], "confusable": [], "extra": ""}
     corpus = CorpusDocument.model_validate(value)
     seeded = await seed_initial_corpus(database_resources.session_factory, corpus)

@@ -143,12 +143,23 @@ class Entry(StrictModel):
     notes: Notes
     added: str
     unconfirmed: bool | None = None
+    tags: Annotated[list[RequiredText], Field(max_length=MAX_NESTED_ITEMS)] | None = (
+        None
+    )
 
     @model_validator(mode="before")
     @classmethod
     def reject_null_optional_fields(cls, value: object) -> object:
         """Reject explicit null while retaining omission information."""
-        return _reject_explicit_nulls(value, frozenset({"unconfirmed"}))
+        return _reject_explicit_nulls(value, frozenset({"unconfirmed", "tags"}))
+
+    @field_validator("tags")
+    @classmethod
+    def require_nonblank_tags(cls, value: list[str] | None) -> list[str] | None:
+        """Reject topic labels that would render as blank."""
+        if value is not None and any(not tag.strip() for tag in value):
+            raise ValueError("tags must contain nonblank text")
+        return value
 
     @model_validator(mode="after")
     def validate_added_date(self) -> Self:

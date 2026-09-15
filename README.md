@@ -160,6 +160,14 @@ positive integers at most 2147483647; messages are strict strings of at most 500
 characters. Bodies are limited to 2 MiB, including uploads without Content-Length.
 Strings, optional-field absence, and array ordering are preserved.
 
+Use `group` for a broad category button and optional `tags` for searchable
+subcategories, such as `"tags": ["fruit", "food"]`. Tags appear under the
+English meaning and match searches with or without a category filter. They
+use the same case, spacing, and Korean normalization as the word fields.
+Matching one tag exactly ranks before partial meaning matches. Tags do not
+create additional category buttons. Apply migration `0004` before deploying
+this reader or publishing tags; entries without tags remain valid.
+
 Examples display the target word in the entry's category color. By default,
 the reader matches the entry's `hangul`, including forms separated by `/`.
 For shortened or conjugated forms, set the usage's optional `focus` list to

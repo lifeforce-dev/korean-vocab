@@ -162,6 +162,7 @@ class RevisionEntry(Base):
     hangul: Mapped[str] = mapped_column(String(10000))
     roman: Mapped[str] = mapped_column(String(10000))
     gloss: Mapped[str] = mapped_column(String(10000))
+    tags: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
     added: Mapped[str] = mapped_column(String(10))
     unconfirmed: Mapped[bool | None] = mapped_column(Boolean)
     notes_breakdown: Mapped[str | None] = mapped_column(String(10000))
@@ -172,6 +173,7 @@ class RevisionEntry(Base):
     normalized_hangul: Mapped[str] = mapped_column(Text)
     normalized_roman: Mapped[str] = mapped_column(Text)
     normalized_gloss: Mapped[str] = mapped_column(Text)
+    normalized_tags: Mapped[str | None] = mapped_column(Text)
     roman_utf16_length: Mapped[int] = mapped_column(Integer)
 
 

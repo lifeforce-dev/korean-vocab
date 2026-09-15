@@ -761,7 +761,7 @@ async def test_populated_0001_migration_backfill_and_json_compatibility(
             )
             assert (
                 await observer.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0003"
+                == "0004"
             )
         verification = await asyncio.to_thread(_command, test_settings, "--verify-only")
         assert verification.returncode == 0
