@@ -46,6 +46,7 @@ _KNOWN_FIELDS = frozenset(
         "entries",
         "expected_revision",
         "extra",
+        "focus",
         "gloss",
         "group",
         "groups",

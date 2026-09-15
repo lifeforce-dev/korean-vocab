@@ -718,9 +718,10 @@ async def test_populated_0001_migration_backfill_and_json_compatibility(
         source = await _source_rows(database_resources)
         before_expansion = await asyncio.to_thread(_command, test_settings)
         assert before_expansion.returncode == 1
-        assert "migration 0002" in before_expansion.stderr
+        assert "apply all schema migrations" in before_expansion.stderr
         await database_resources.dispose()
         command.upgrade(migration_config, "0002")
+        command.upgrade(migration_config, "head")
         async with database_resources.session() as observer:
             assert all(
                 not rows for rows in (await read_materialized_rows(observer)).values()
@@ -760,7 +761,7 @@ async def test_populated_0001_migration_backfill_and_json_compatibility(
             )
             assert (
                 await observer.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0002"
+                == "0003"
             )
         verification = await asyncio.to_thread(_command, test_settings, "--verify-only")
         assert verification.returncode == 0
@@ -808,6 +809,7 @@ async def test_failed_0002_migration_preserves_0001_history_and_retries(
             connection.execute(text("DROP TABLE revision_entry"))
         await database_resources.dispose()
         command.upgrade(migration_config, "0002")
+        command.upgrade(migration_config, "head")
         result = await asyncio.to_thread(_command, test_settings)
         assert result.returncode == 0
         assert await _source_rows(database_resources) == source

@@ -15,7 +15,7 @@ from k_recall.database import DatabaseResources
 from k_recall.main import create_app
 from k_recall.materialization import materialize_revision
 from k_recall.models import PublishedState, RevisionMaterialization
-from k_recall.presentation import emphasis_segments
+from k_recall.presentation import emphasis_segments, example_segments
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
@@ -216,6 +216,92 @@ def test_emphasis_preserves_unmatched_asterisks() -> None:
     assert emphasis_segments("*") == [("*", False)]
 
 
+@pytest.mark.parametrize(
+    ("text", "headword", "focus", "targets"),
+    [
+        ("\ub9de\uc544 \ub9de\uc544!", "\ub9de\uc544", None, ["\ub9de\uc544"] * 2),
+        (
+            "\uc9c4\uc9dc\ub85c?",
+            "\uc9c4\uc9dc / \uc9c4\uc9dc\ub85c",
+            None,
+            ["\uc9c4\uc9dc\ub85c"],
+        ),
+        (
+            "\uc544 \uadf8\ub2c8\uae4c~",
+            "\uadf8\ub7ec\ub2c8\uae4c",
+            ["\uadf8\ub2c8\uae4c"],
+            ["\uadf8\ub2c8\uae4c"],
+        ),
+        ("\ub9de\ub2e4!", "\ub9de\uc544", ["\ub9de\ub2e4"], ["\ub9de\ub2e4"]),
+        (
+            "\ub9de\uc544 / \ub9de\ub2e4",
+            "\ub9de\uc544",
+            ["\ub9de\ub2e4"],
+            ["\ub9de\ub2e4"],
+        ),
+        (
+            "\uadf8\ub7fc\uc694 / \uadf8\ub7fc",
+            "\uadf8\ub7fc",
+            ["\uadf8\ub7fc", "\uadf8\ub7fc\uc694"],
+            ["\uadf8\ub7fc\uc694", "\uadf8\ub7fc"],
+        ),
+        ("keep [a+] literal", "[a+]", None, ["[a+]"]),
+        ("unrelated example", "word", None, []),
+    ],
+)
+def test_example_words_preserve_text_and_select_written_forms(
+    text: str, headword: str, focus: list[str] | None, targets: list[str]
+) -> None:
+    segments = example_segments(text, headword, focus)
+
+    assert "".join(part for part, _ in segments) == text
+    assert [part for part, is_target in segments if is_target] == targets
+
+
+@pytest.mark.parametrize("path", ["/", "/?q=maja", "/entries/maja"])
+@pytest.mark.parametrize("is_htmx", [False, True])
+async def test_example_word_selections_survive_publication_and_reader_views(
+    api_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    path: str,
+    is_htmx: bool,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+
+    response = await api_client.get(
+        path, headers={"HX-Request": "true"} if is_htmx else {}
+    )
+
+    assert response.status_code == 200
+    assert (
+        '<span class="example-target">\ub9de\uc544</span> '
+        '<span class="example-target">\ub9de\uc544</span>'
+    ) in response.text
+    assert '<span class="example-target">\ub9de\uc544\uc694</span>' in response.text
+    assert '<span class="example-target">\ub9de\ub2e4</span>!' in response.text
+
+
+async def test_example_word_selection_keeps_markup_escaped(
+    api_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    changed = seed_document.model_copy(deep=True)
+    usage = changed.entries[0].usages[0]
+    usage.example = 'before <img src=x onerror="alert(1)"> after'
+    usage.focus = ['<img src=x onerror="alert(1)">']
+    await _publish_fixture(database_resources, changed, "Example escaping")
+
+    response = await api_client.get("/")
+
+    assert (
+        '<span class="example-target">'
+        "&lt;img src=x onerror=&#34;alert(1)&#34;&gt;</span>"
+    ) in response.text
+    assert "<img src=x" not in response.text
+
+
 async def test_unknown_groups_render_with_the_css_fallback(
     api_client: AsyncClient,
     database_resources: DatabaseResources,
@@ -362,7 +448,7 @@ async def test_enabled_reader_has_no_js_forms_and_encoded_navigation(
     assert 'method="get" action="/"' in response.text
     assert '<label class="search-label" for="_reader-search">' in response.text
     assert 'name="q" value="a&amp;b + / &#34;quoted&#34;"' in response.text
-    assert 'type="submit">Search</button>' in response.text
+    assert re.search(r'<button\b[^>]*type="submit"[^>]*>Search</button>', response.text)
     assert 'type="submit">Refresh words</button>' in response.text
     assert 'hx-get="/"' in response.text
     assert "q=a%26b+%2B+%2F+%22quoted%22" in decoded

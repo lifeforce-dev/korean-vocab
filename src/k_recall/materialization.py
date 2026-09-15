@@ -140,6 +140,7 @@ async def materialize_revision(
             "translation": usage.translation,
             "example": usage.example,
             "aside": usage.aside,
+            "focus": usage.focus,
             "normalized_label": normalize(usage.label),
             "normalized_translation": normalize(usage.translation),
             "normalized_example": normalize(usage.example),

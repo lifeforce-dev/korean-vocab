@@ -160,6 +160,20 @@ positive integers at most 2147483647; messages are strict strings of at most 500
 characters. Bodies are limited to 2 MiB, including uploads without Content-Length.
 Strings, optional-field absence, and array ordering are preserved.
 
+Examples display the target word in the entry's category color. By default,
+the reader matches the entry's `hangul`, including forms separated by `/`.
+For shortened or conjugated forms, set the usage's optional `focus` list to
+the exact text to color. For example, `"focus": ["\uB9DE\uB2E4"]` selects matda
+in an example for maja. Every selected form must occur in that usage's `example`.
+An explicit list replaces automatic matching; include every form that should
+receive color in that example. The reader colors every occurrence and prefers
+the longest form when selections overlap. Keep `example` as plain text.
+
+Apply Alembic migration `0003` before running this reader or publishing `focus`
+selections. Existing published text remains unchanged; add selections to those
+entries through a new publication. Updating the packaged seed does not replace
+an existing published corpus.
+
 Validate, publish, and restore return `revision`, `added`, `updated`, `deleted`,
 and `unchanged`. Counts combine group and entry changes by stable ID. Reordering
 groups or entries creates a revision even when these counts are zero. Identical

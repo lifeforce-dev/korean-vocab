@@ -391,7 +391,7 @@ async def test_materialization_preserves_source_order_optional_values_and_forwar
         assert [
             {
                 key: usage[key]
-                for key in ("label", "translation", "example", "aside")
+                for key in ("label", "translation", "example", "aside", "focus")
                 if usage[key] is not None
             }
             for usage in usages

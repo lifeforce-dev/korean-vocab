@@ -6,6 +6,7 @@ Context:
 - reference_urls: dict[str, str] for direct reference navigation.
 - browse_url: str for normal return navigation.
 - emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
+- example_segments: Callable[[str, str, list[str] | None], list[tuple[str, bool]]].
 Rendered by GET /entries/{entry_id} as a direct result or inside the full page.
 #}
 {% from "components/entry.html" import render_entry %}
@@ -18,6 +19,6 @@ Rendered by GET /entries/{entry_id} as a direct result or inside the full page.
       <h2 class="group-name">{{ target_detail.group.name }}</h2>
       <p class="group-description">{{ target_detail.group.description }}</p>
     </div>
-    {{ render_entry(target_detail.entry, target_detail.group, reference_labels, emphasis_segments, reference_urls) }}
+    {{ render_entry(target_detail.entry, target_detail.group, reference_labels, emphasis_segments, example_segments, reference_urls) }}
   </section>
 </main>

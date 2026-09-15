@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import ValidationError
 
 from k_recall.dependencies import SessionDependency
-from k_recall.presentation import emphasis_segments, group_match_runs
+from k_recall.presentation import emphasis_segments, example_segments, group_match_runs
 from k_recall.schemas import MAX_REVISION
 from k_recall.search_repository import EntryLabel
 from k_recall.search_service import (
@@ -269,6 +269,7 @@ def _page_context(request: Request, page: SearchPage) -> dict[str, object]:
             revision=page.revision,
         ),
         "emphasis_segments": emphasis_segments,
+        "example_segments": example_segments,
     }
 
 
@@ -284,6 +285,7 @@ def _target_context(request: Request, target: SearchTarget) -> dict[str, object]
         "reference_urls": _reference_urls(request, target.revision, reference_labels),
         "browse_url": _reader_url(request, revision=target.revision),
         "emphasis_segments": emphasis_segments,
+        "example_segments": example_segments,
     }
 
 

@@ -215,6 +215,7 @@ class RevisionUsage(Base):
     translation: Mapped[str] = mapped_column(String(10000))
     example: Mapped[str] = mapped_column(String(10000))
     aside: Mapped[str | None] = mapped_column(String(10000))
+    focus: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
     normalized_label: Mapped[str] = mapped_column(Text)
     normalized_translation: Mapped[str] = mapped_column(Text)
     normalized_example: Mapped[str] = mapped_column(Text)

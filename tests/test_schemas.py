@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from pydantic import ValidationError
 
-from k_recall.schemas import CorpusDocument, PublicationRequest, RestoreRequest
+from k_recall.schemas import CorpusDocument, PublicationRequest, RestoreRequest, Usage
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -31,6 +31,21 @@ TEXT_PATHS: tuple[tuple[str | int, ...], ...] = (
     ("entries", 0, "notes", "tone"),
     ("entries", 0, "notes", "extra"),
 )
+
+
+@pytest.mark.parametrize("focus", [None, [], [""], [" "], ["missing"], ["\x00"]])
+def test_example_focus_rejects_selections_that_cannot_identify_a_word(
+    focus: object,
+) -> None:
+    with pytest.raises(ValidationError):
+        Usage.model_validate(
+            {
+                "label": "reply",
+                "example": "right right",
+                "translation": "yes",
+                "focus": focus,
+            }
+        )
 
 
 def _set_text(value: object, path: tuple[str | int, ...], text: str) -> None:

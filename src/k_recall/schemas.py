@@ -93,12 +93,22 @@ class Usage(StrictModel):
     example: RequiredText
     translation: RequiredText
     aside: Text | None = None
+    focus: RequiredTextList | None = None
 
     @model_validator(mode="before")
     @classmethod
     def reject_null_optional_fields(cls, value: object) -> object:
         """Reject explicit null while retaining omission information."""
-        return _reject_explicit_nulls(value, frozenset({"aside"}))
+        return _reject_explicit_nulls(value, frozenset({"aside", "focus"}))
+
+    @model_validator(mode="after")
+    def validate_focus(self) -> Self:
+        """Require selected word forms to occur in the unchanged example text."""
+        if self.focus is not None and any(
+            not form.strip() or form not in self.example for form in self.focus
+        ):
+            raise ValueError("each focus form must be nonblank and occur in example")
+        return self
 
 
 class Notes(StrictModel):

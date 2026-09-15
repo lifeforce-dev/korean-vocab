@@ -120,7 +120,7 @@ async def backfill_search(
         context = f"revision {revision_id}: " if revision_id is not None else ""
         raise BackfillError(
             f"{context}backfill storage is unavailable; check connectivity and "
-            "migration 0002, then retry"
+            "apply all schema migrations, then retry"
         ) from error
 
 

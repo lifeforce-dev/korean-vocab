@@ -6,7 +6,7 @@ from itertools import groupby
 from k_recall.search_repository import GroupSummary
 from k_recall.search_service import SearchMatch
 
-__all__ = ["emphasis_segments", "group_match_runs"]
+__all__ = ["emphasis_segments", "example_segments", "group_match_runs"]
 
 type EmphasisSegment = tuple[str, bool]
 type GroupMatchRun = tuple[GroupSummary, tuple[SearchMatch, ...], str]
@@ -23,6 +23,25 @@ def emphasis_segments(text: str) -> list[EmphasisSegment]:
         for part in _EMPHASIS_PATTERN.split(text)
         if part
     ]
+
+
+def example_segments(
+    text: str, headword: str, focus: list[str] | None = None
+) -> list[EmphasisSegment]:
+    """Identify selected forms or written headwords without changing the example."""
+    forms = (
+        set(focus)
+        if focus is not None
+        else {form.strip() for form in headword.split("/") if form.strip()}
+    )
+    if not forms:
+        return [(text, False)] if text else []
+    pattern = (
+        "("
+        + "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+        + ")"
+    )
+    return [(part, part in forms) for part in re.split(pattern, text) if part]
 
 
 def group_match_runs(

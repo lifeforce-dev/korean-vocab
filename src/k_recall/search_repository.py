@@ -278,7 +278,7 @@ async def load_entries(
         .order_by(RevisionAlias.entry_id, RevisionAlias.ordinal)
     ):
         aliases[entry_id].append(value)
-    usages: dict[str, list[dict[str, str]]] = {
+    usages: dict[str, list[dict[str, object]]] = {
         entry_id: [] for entry_id in selected_ids
     }
     for usage in await session.scalars(
@@ -294,6 +294,7 @@ async def load_entries(
                 RevisionUsage.translation,
                 RevisionUsage.example,
                 RevisionUsage.aside,
+                RevisionUsage.focus,
                 raiseload=True,
             )
         )
@@ -306,6 +307,7 @@ async def load_entries(
                     ("translation", usage.translation),
                     ("example", usage.example),
                     ("aside", usage.aside),
+                    ("focus", usage.focus),
                 )
                 if value is not None
             }
@@ -356,7 +358,7 @@ async def load_entries(
 def _display_entry(
     row: RevisionEntry,
     aliases: list[str],
-    usages: list[dict[str, str]],
+    usages: list[dict[str, object]],
     references: dict[tuple[str, str], list[EntryLabel]],
 ) -> Entry:
     notes: dict[str, object] = {

@@ -18,7 +18,7 @@
   {%- endfor -%}
 {%- endmacro %}
 
-{% macro render_entry(entry, group, reference_labels, emphasis_segments, reference_urls=None) -%}
+{% macro render_entry(entry, group, reference_labels, emphasis_segments, example_segments, reference_urls=None) -%}
 <article class="entry" id="{{ entry.id }}" data-entry-id="{{ entry.id }}" data-group="{{ entry.group }}">
   <div class="entry-head">
     <h3 class="entry-hangul" lang="ko">{{ entry.hangul }}</h3>
@@ -32,7 +32,11 @@
     {% for usage in entry.usages %}
       <div class="usage">
         <span class="usage-label">{{ usage.label }}</span>
-        <span class="usage-example" lang="ko">{{ usage.example }}</span>
+        <span class="usage-example" lang="ko">
+          {%- for segment, is_target in example_segments(usage.example, entry.hangul, usage.focus) -%}
+            {%- if is_target -%}<span class="example-target">{{ segment }}</span>{%- else -%}{{ segment }}{%- endif -%}
+          {%- endfor -%}
+        </span>
         <span class="usage-translation">{{ render_emphasis(usage.translation, emphasis_segments) }}</span>
         <span class="usage-aside">{% if usage.aside is not none %}{{ render_emphasis(usage.aside, emphasis_segments) }}{% endif %}</span>
       </div>

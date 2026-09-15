@@ -11,6 +11,7 @@ Context:
 - previous_url, next_url: str | None for normal page navigation.
 - first_page_url: str for an out-of-range reset.
 - emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
+- example_segments: Callable[[str, str, list[str] | None], list[tuple[str, bool]]].
 - groups and group_urls: bounded current groups and their navigation URLs.
 Rendered by GET / as the bounded result partial or inside the full page.
 #}
@@ -36,7 +37,7 @@ Rendered by GET / as the bounded result partial or inside the full page.
         <p class="group-description">{{ group.description }}</p>
       </div>
       {% for match in matches %}
-        {{ render_entry(match.entry, group, reference_labels, emphasis_segments, reference_urls) }}
+        {{ render_entry(match.entry, group, reference_labels, emphasis_segments, example_segments, reference_urls) }}
       {% endfor %}
     </section>
   {% else %}
