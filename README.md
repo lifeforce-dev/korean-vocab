@@ -59,7 +59,11 @@ browser does not send fragments to the server.
 If the network fails, the loaded page remains readable. New searches and
 off-page raw-hash navigation remain unavailable until the connection returns.
 Browser Find and print operate on the phrases in the loaded page only. Use
-**Refresh words** to request the current revision without reloading the page.
+**Refresh words** to request the current revision. When a deployment changes
+the bundled CSS or JavaScript, the next reader request reloads the complete
+page with new asset URLs, preserving the requested search and category.
+HTMX requests carry the page's `X-Asset-Version`; missing or outdated versions
+receive `HX-Redirect` so an open tab cannot combine new markup with old styles.
 
 The generated `.env` and `.local` files are ignored and use owner-only file
 permissions. `k-recall-local init` leaves a PostgreSQL 18 cluster running and is

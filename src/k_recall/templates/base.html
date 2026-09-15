@@ -8,11 +8,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;700&amp;family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,600;1,400&amp;display=swap">
-  <link rel="stylesheet" href="{{ url_for('static', path='/css/styles.css').path }}">
-  <script defer src="{{ url_for('static', path='/js/vendor/htmx.min.js').path }}"></script>
-  <script type="module" src="{{ url_for('static', path='/js/app.js').path }}"></script>
+  <link rel="stylesheet" href="{{ url_for('static', path='/css/styles.css').path }}?v={{ asset_version }}">
+  <script defer src="{{ url_for('static', path='/js/vendor/htmx.min.js').path }}?v={{ asset_version }}"></script>
+  <script type="module" src="{{ url_for('static', path='/js/app.js').path }}?v={{ asset_version }}"></script>
 </head>
-<body id="_reader-page">
+<body id="_reader-page" hx-headers='{{ {"X-Asset-Version": asset_version} | tojson }}'>
   <div id="_reader-notifications" aria-live="polite"></div>
   {% block content %}{% endblock %}
 </body>

@@ -23,6 +23,7 @@ from k_recall.models import PublishedState
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument, Notes, Usage
 from k_recall.service import seed_initial_corpus
+from k_recall.templating import ASSET_VERSION
 from tests.browser_support import LATE_CANCELLED_RESPONSES, hold_reader_responses
 
 COLLISION_ENTRY_IDS = (
@@ -351,6 +352,71 @@ async def test_server_search_coalesces_ime_and_keeps_caret_keyboard_and_group(
             ).count()
             == 0
         )
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_refresh_replaces_old_assets_and_restores_word_colors(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    legacy: bool,
+) -> None:
+    corpus = seed_document.model_copy(deep=True)
+    next(entry for entry in corpus.entries if entry.id == "maja").tags = ["agreement"]
+    await seed_initial_corpus(database_resources.session_factory, corpus)
+    async with _browser_page(server_browser_url) as page:
+
+        async def old_document(route: Route) -> None:
+            response = await route.fetch()
+            html = await response.text()
+            if legacy:
+                html = re.sub(r" hx-headers='[^']*'", "", html)
+                html = html.replace(f"?v={ASSET_VERSION}", "")
+            else:
+                html = html.replace(ASSET_VERSION, "older-build")
+            await route.fulfill(response=response, body=html)
+
+        async def old_stylesheet(route: Route) -> None:
+            version = parse_qs(urlsplit(route.request.url).query).get("v")
+            if version == [ASSET_VERSION]:
+                await route.continue_()
+            else:
+                await route.fulfill(
+                    content_type="text/css", body=".example-target { color: inherit; }"
+                )
+
+        await page.route(f"{server_browser_url}/?**", old_document, times=1)
+        await page.route(f"{server_browser_url}/static/css/styles.css*", old_stylesheet)
+        await page.goto("/?q=maja&group=reactions")
+        target = page.locator("#maja .example-target").first
+        assert await target.evaluate(
+            "element => getComputedStyle(element).color === "
+            "getComputedStyle(element.parentElement).color"
+        )
+
+        async with page.expect_response(
+            lambda response: response.request.is_navigation_request()
+        ):
+            await page.get_by_role("button", name="Refresh words").click()
+        await page.wait_for_load_state()
+
+        assert await target.evaluate(
+            "element => getComputedStyle(element).color !== "
+            "getComputedStyle(element.parentElement).color"
+        )
+        assert await page.locator(".entry-tags-label").evaluate(
+            "element => parseFloat(getComputedStyle(element).marginRight) > 0"
+        )
+        assert parse_qs(urlsplit(page.url).query)["q"] == ["maja"]
+        assert parse_qs(urlsplit(page.url).query)["group"] == ["reactions"]
+        async with page.expect_response(
+            lambda response: response.request.headers.get("hx-request") == "true"
+        ) as refreshed:
+            await page.get_by_role("button", name="Refresh words").click()
+        response = await refreshed.value
+        assert "hx-redirect" not in response.headers
+        assert response.request.headers["x-asset-version"] == ASSET_VERSION
         assert await page.evaluate("window.__cspViolations") == []
 
 

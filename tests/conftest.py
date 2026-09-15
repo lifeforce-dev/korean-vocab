@@ -28,6 +28,7 @@ from k_recall.models import (
 )
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
+from k_recall.templating import ASSET_VERSION
 
 type JsonObject = dict[str, object]
 
@@ -159,6 +160,7 @@ async def api_client(test_settings: Settings) -> AsyncIterator[AsyncClient]:
         AsyncClient(
             transport=ASGITransport(app=application),
             base_url="http://test",
+            headers={"X-Asset-Version": ASSET_VERSION},
         ) as client,
     ):
         yield client
@@ -195,5 +197,6 @@ async def server_search_client(
     async with AsyncClient(
         transport=ASGITransport(app=server_search_application),
         base_url="http://test",
+        headers={"X-Asset-Version": ASSET_VERSION},
     ) as client:
         yield client

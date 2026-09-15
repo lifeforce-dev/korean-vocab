@@ -36,6 +36,7 @@ from k_recall.search_service import (
     read_search_target,
 )
 from k_recall.service import seed_initial_corpus
+from k_recall.templating import ASSET_VERSION
 from tests.browser_support import LATE_CANCELLED_RESPONSES, hold_reader_responses
 from tests.performance.support import (
     Measurement,
@@ -711,7 +712,11 @@ async def test_real_http_search_preflight(
     application = create_app(server_search_settings)
     cases = _query_cases(fixture, size)
     with owned_http_server(application) as base_url:
-        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=60,
+            headers={"X-Asset-Version": ASSET_VERSION},
+        ) as client:
             results = await _preflight_cases(client, None, cases, seeded.revision)
     failures: list[str] = []
     for item in results:
@@ -748,7 +753,11 @@ async def test_real_http_search_matrix(
     cases = _query_cases(fixture, size)
     application = create_app(server_search_settings)
     with owned_http_server(application) as base_url:
-        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=60,
+            headers={"X-Asset-Version": ASSET_VERSION},
+        ) as client:
             preflight = await _preflight_cases(client, None, cases, seeded.revision)
             preflight_failures: list[str] = []
             for item in preflight:
@@ -789,7 +798,11 @@ async def test_real_http_search_matrix(
 
     diagnostic_application = create_app(server_search_settings)
     with instrumented_http_server(diagnostic_application) as (base_url, registry):
-        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=60,
+            headers={"X-Asset-Version": ASSET_VERSION},
+        ) as client:
             for case in cases:
                 diagnostic, diagnostic_failures = await _measure_diagnostic_case(
                     client,
@@ -894,7 +907,11 @@ async def test_real_http_search_resource_diagnostics(
     failures: list[str] = []
     application = create_app(server_search_settings)
     with instrumented_http_server(application) as (base_url, registry):
-        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=60,
+            headers={"X-Asset-Version": ASSET_VERSION},
+        ) as client:
             for case in cases:
                 diagnostic, case_failures = await _measure_diagnostic_case(
                     client,
@@ -1394,7 +1411,11 @@ async def test_scale_publication_restore_and_current_revision(
         owned_http_server(application) as base_url,
         release_held_reader(),
     ):
-        async with httpx.AsyncClient(base_url=base_url, timeout=120) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=120,
+            headers={"X-Asset-Version": ASSET_VERSION},
+        ) as client:
             original_public = (await client.get("/api/corpus")).json()
             assert original_public == {
                 "revision": seeded.revision,
@@ -1758,7 +1779,11 @@ async def test_maximum_fields_fanout_allocations_and_query_plans(
 
     application = create_app(server_search_settings)
     with owned_http_server(application) as base_url:
-        async with httpx.AsyncClient(base_url=base_url, timeout=60) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=60,
+            headers={"X-Asset-Version": ASSET_VERSION},
+        ) as client:
             response = await client.get(
                 "/",
                 params={"q": "needle", "revision": seeded.revision},

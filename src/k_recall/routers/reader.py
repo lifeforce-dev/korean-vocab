@@ -20,7 +20,7 @@ from k_recall.search_service import (
     read_search_page,
     read_search_target,
 )
-from k_recall.templating import templates
+from k_recall.templating import ASSET_VERSION, templates
 
 __all__ = [
     "READER_HEADERS",
@@ -38,7 +38,7 @@ READER_HEADERS: dict[str, str] = {
         "img-src 'self'; base-uri 'none'; form-action 'self'; "
         "frame-ancestors 'none'"
     ),
-    "Vary": "HX-Request",
+    "Vary": "HX-Request, X-Asset-Version",
 }
 
 type HxRequest = Annotated[str | None, Header(alias="HX-Request")]
@@ -70,6 +70,8 @@ async def reader_endpoint(
     refresh: bool = False,
 ) -> Response:
     """Render a bounded reader representation."""
+    if redirect := _asset_redirect(request, hx_request):
+        return redirect
     search_request = _validated_request(
         SearchRequest,
         {
@@ -113,6 +115,8 @@ async def reader_entry_endpoint(
     revision: QueryRevision = None,
 ) -> Response:
     """Render one current entry through a direct indexed lookup."""
+    if redirect := _asset_redirect(request, hx_request):
+        return redirect
     target_request = _validated_request(
         TargetRequest,
         {"entry_id": entry_id, "revision": revision},
@@ -132,6 +136,15 @@ async def reader_entry_endpoint(
         context=context,
         headers=READER_HEADERS,
     )
+
+
+def _asset_redirect(request: Request, hx_request: str | None) -> HTMLResponse | None:
+    if hx_request != "true" or request.headers.get("X-Asset-Version") == ASSET_VERSION:
+        return None
+    location = request.url.path
+    if request.url.query:
+        location += f"?{request.url.query}"
+    return HTMLResponse(headers={**READER_HEADERS, "HX-Redirect": location})
 
 
 def is_server_reader_request(request: Request) -> bool:

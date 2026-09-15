@@ -3,6 +3,7 @@
 import re
 from html import unescape
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -19,6 +20,7 @@ from k_recall.presentation import emphasis_segments, example_segments
 from k_recall.repository import add_revision
 from k_recall.schemas import CorpusDocument
 from k_recall.service import seed_initial_corpus
+from k_recall.templating import ASSET_VERSION, static_asset_version
 
 
 class _ReaderLinks(HTMLParser):
@@ -50,7 +52,7 @@ class _ReaderLinks(HTMLParser):
 
 def _assert_reader_headers(response: Response) -> None:
     assert response.headers["cache-control"] == "no-store"
-    assert response.headers["vary"] == "HX-Request"
+    assert response.headers["vary"] == "HX-Request, X-Asset-Version"
     policy = {
         words[0]: set(words[1:])
         for directive in response.headers["content-security-policy"].split(";")
@@ -142,7 +144,7 @@ async def test_navigation_and_htmx_share_one_published_revision(
         assert response.status_code == 200
         _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
-        assert response.headers["vary"] == "HX-Request"
+        assert response.headers["vary"] == "HX-Request, X-Asset-Version"
         assert response.headers["content-security-policy"].startswith(
             "default-src 'self'; script-src 'self'"
         )
@@ -424,6 +426,48 @@ async def test_vendored_htmx_and_license_are_served(
 
 def _rendered_entry_ids(html: str) -> list[str]:
     return re.findall(r'<article class="entry" id="([^"]+)"', html)
+
+
+def test_asset_version_tracks_contents_instead_of_file_size_or_timestamp(
+    tmp_path: Path,
+) -> None:
+    stylesheet = tmp_path / "styles.css"
+    stylesheet.write_bytes(b"old")
+    original = static_asset_version(tmp_path)
+
+    stylesheet.write_bytes(b"new")
+    assert static_asset_version(tmp_path) != original
+    stylesheet.write_bytes(b"old")
+    assert static_asset_version(tmp_path) == original
+
+
+@pytest.mark.parametrize("version", [None, "older-build", ASSET_VERSION])
+@pytest.mark.parametrize("url", ["/?q=right&group=reactions", "/entries/maja"])
+async def test_outdated_reader_assets_require_full_navigation(
+    api_client: AsyncClient,
+    seeded_revision: int,
+    version: str | None,
+    url: str,
+) -> None:
+    del api_client.headers["X-Asset-Version"]
+    headers = {"HX-Request": "true"}
+    if version is not None:
+        headers["X-Asset-Version"] = version
+
+    response = await api_client.get(url, headers=headers)
+
+    assert response.status_code == 200
+    _assert_reader_headers(response)
+    if version == ASSET_VERSION:
+        assert "HX-Redirect" not in response.headers
+        assert "<!doctype html>" not in response.text
+        assert 'class="entry"' in response.text
+        return
+    assert response.headers["HX-Redirect"] == url
+    reloaded = await api_client.get(response.headers["HX-Redirect"])
+    assert reloaded.status_code == 200
+    assert "<!doctype html>" in reloaded.text
+    assert f"/static/css/styles.css?v={ASSET_VERSION}" in reloaded.text
 
 
 def _expanded_document(seed_document: CorpusDocument, size: int) -> CorpusDocument:
@@ -722,7 +766,7 @@ async def test_enabled_reader_rejects_malformed_inputs_with_html(
         assert response.status_code == 422
         _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
-        assert response.headers["vary"] == "HX-Request"
+        assert response.headers["vary"] == "HX-Request, X-Asset-Version"
         assert response.text.count('id="_reader-error"') == 1
         assert 'role="alert"' in response.text
         assert "Check the address or search values" in response.text
@@ -814,7 +858,9 @@ async def test_enabled_reader_reports_storage_failure_as_html() -> None:
     async with (
         application.router.lifespan_context(application),
         AsyncClient(
-            transport=ASGITransport(app=application), base_url="http://test"
+            transport=ASGITransport(app=application),
+            base_url="http://test",
+            headers={"X-Asset-Version": ASSET_VERSION},
         ) as client,
     ):
         responses = [
