@@ -50,6 +50,7 @@ class SearchHead:
     revision: int | None
     schema_version: int | None
     format_version: int | None
+    entry_count: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,13 +93,14 @@ class FuzzyCandidate:
 
 
 async def get_search_head(session: AsyncSession) -> SearchHead | None:
-    """Read the head and its completion format in one scalar projection."""
+    """Resolve the published head with one statement and no second SELECT."""
     row = (
         await session.execute(
             select(
                 PublishedState.revision_id,
                 ContentRevision.schema_version,
                 RevisionMaterialization.format_version,
+                RevisionMaterialization.entry_count,
             )
             .outerjoin(
                 ContentRevision, ContentRevision.id == PublishedState.revision_id

@@ -99,26 +99,37 @@ class SearchPage:
     has_more: bool
     groups: tuple[GroupSummary, ...]
     matches: tuple[SearchMatch, ...]
+    entry_count: int
 
 
 @dataclass(frozen=True, slots=True)
 class SearchTarget:
     revision: int
     detail: LoadedEntry
+    entry_count: int
 
 
-async def _resolve_revision(session: AsyncSession, expected: int | None) -> int:
+@dataclass(frozen=True, slots=True)
+class ResolvedHead:
+    revision: int
+    entry_count: int
+
+
+async def _resolve_head(session: AsyncSession, expected: int | None) -> ResolvedHead:
     head = await get_search_head(session)
     if head is None or head.revision is None:
         raise UnseededCorpusError("published corpus is not initialized")
     if expected is not None and expected != head.revision:
         raise RevisionConflictError(head.revision)
+    # Every materialization row stores a NOT NULL entry_count; the None check
+    # narrows the outer join.
     if (
         head.schema_version != 1
         or head.format_version != MATERIALIZATION_FORMAT_VERSION
+        or head.entry_count is None
     ):
         raise StorageUnavailableError("published search is unavailable")
-    return head.revision
+    return ResolvedHead(revision=head.revision, entry_count=head.entry_count)
 
 
 async def read_search_page(
@@ -138,7 +149,8 @@ async def read_search_page(
     group = request.group or None
     offset = (request.page - 1) * request.limit
     try:
-        revision = await _resolve_revision(session, request.revision)
+        head = await _resolve_head(session, request.revision)
+        revision = head.revision
         groups = await load_groups(session, revision)
         if clear_missing_group and not any(item.id == group for item in groups):
             group = None
@@ -196,6 +208,7 @@ async def read_search_page(
                 )
                 for identity, detail in zip(selected, entries, strict=True)
             ),
+            entry_count=head.entry_count,
         )
     except (OSError, PostgresError, SQLAlchemyError, ValidationError) as error:
         raise StorageUnavailableError("published search is unavailable") from error
@@ -213,11 +226,13 @@ async def read_search_target(
         StorageUnavailableError: Search storage is unavailable or incompatible.
     """
     try:
-        revision = await _resolve_revision(session, request.revision)
-        entries = await load_entries(session, revision, [request.entry_id])
+        head = await _resolve_head(session, request.revision)
+        entries = await load_entries(session, head.revision, [request.entry_id])
         if not entries:
             raise EntryNotFoundError("entry was not found")
-        return SearchTarget(revision, entries[0])
+        return SearchTarget(
+            revision=head.revision, detail=entries[0], entry_count=head.entry_count
+        )
     except (OSError, PostgresError, SQLAlchemyError, ValidationError) as error:
         raise StorageUnavailableError("published search is unavailable") from error
 

@@ -9,8 +9,11 @@ from sqlalchemy import event
 from sqlalchemy.engine import Connection
 
 from k_recall.database import DatabaseResources
+from k_recall.materialization import materialize_revision
+from k_recall.models import PublishedState
+from k_recall.repository import add_revision
 from k_recall.schemas import MAX_REVISION, CorpusDocument
-from k_recall.search_repository import load_entries, select_direct_page
+from k_recall.search_repository import get_search_head, load_entries, select_direct_page
 from k_recall.search_service import (
     SearchRequest,
     TargetRequest,
@@ -287,3 +290,49 @@ async def test_maximum_page_offset_and_unknown_text_group_are_bounded_empty_read
         assert not page.has_more
         assert len(reads) <= 5
         assert not any(".corpus" in read.statement for read in reads)
+
+
+async def test_head_entry_count_is_the_revision_total_not_the_page_length(
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, seed_document
+    )
+    async with database_resources.session() as session:
+        head = await get_search_head(session)
+        empty_page = await read_search_page(session, SearchRequest(q="zzzzz", limit=2))
+        target = await read_search_target(
+            session, TargetRequest(entry_id=seed_document.entries[0].id)
+        )
+
+    assert head is not None
+    assert (head.revision, head.entry_count) == (seeded.revision, 18)
+    assert empty_page.matches == ()
+    assert empty_page.entry_count == 18
+    assert target.entry_count == 18
+
+    grown = seed_document.model_copy(deep=True)
+    grown.entries.append(
+        grown.entries[-1].model_copy(deep=True, update={"id": "extra-entry"})
+    )
+    async with (
+        database_resources.session_factory() as session,
+        session.begin(),
+    ):
+        state = await session.get(PublishedState, 1, with_for_update=True)
+        assert state is not None
+        revision = await add_revision(
+            session,
+            schema_version=grown.schema_version,
+            corpus=grown.model_dump(mode="json", exclude_unset=True),
+            message="Nineteenth entry",
+        )
+        await materialize_revision(session, revision.id, grown)
+        state.revision_id = revision.id
+
+    async with database_resources.session() as session:
+        republished = await get_search_head(session)
+
+    assert republished is not None
+    assert (republished.revision, republished.entry_count) == (revision.id, 19)
