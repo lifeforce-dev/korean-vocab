@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tracemalloc
+from collections import Counter
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -13,7 +14,7 @@ from threading import Event
 from time import perf_counter_ns
 from typing import Any, cast
 from unittest.mock import patch as mock_patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -67,6 +68,8 @@ _ARTICLE_PATTERN = re.compile(r'data-entry-id="([^"]+)"')
 _REVISION_PATTERN = re.compile(r'data-revision="(\d+)"')
 _WARMUPS = 20
 _MEASURED = 200
+_APPEND_LIMIT = 30
+_APPEND_PAGES = 20
 
 type Sample = dict[str, Any]
 type Registry = dict[str, Sample]
@@ -1947,3 +1950,262 @@ async def test_browser_failure_persists_completed_samples_and_cleanup(
     assert all(record["context_closed"] is True for record in cleanup_records)
     assert all(record["browser_closed"] is True for record in cleanup_records)
     assert all(record["playwright_stopped"] is True for record in cleanup_records)
+
+
+def _page_query_value(url: str) -> str:
+    return parse_qs(urlsplit(url).query).get("page", [""])[0]
+
+
+async def _arm_append_paint(page: Page, expected_entries: int) -> None:
+    """Record the paint result two frames after the document contains
+    expected_entries entry articles and the append request has started.
+    """
+    await page.evaluate(
+        """expected => {
+            window.__requestStart = 0;
+            window.__appendResult = null;
+            document.addEventListener('htmx:beforeRequest', () => {
+                if (!window.__requestStart) {
+                    window.__requestStart = performance.now();
+                }
+            }, {once: true});
+            const check = () => {
+                const loaded = document.querySelectorAll(
+                    'article[data-entry-id]'
+                ).length;
+                if (loaded >= expected && window.__requestStart > 0) {
+                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                        window.__appendResult = {
+                            revealToPaintMs:
+                                performance.now() - window.__appendStart,
+                            requestToPaintMs:
+                                performance.now() - window.__requestStart,
+                            domNodes:
+                                document.getElementsByTagName('*').length,
+                        };
+                    }));
+                    return;
+                }
+                requestAnimationFrame(check);
+            };
+            requestAnimationFrame(check);
+        }""",
+        expected_entries,
+    )
+
+
+async def _append_sample(
+    page: Page, append_index: int, expected_entries: int
+) -> Sample:
+    """Reveal the sentinel once and record that append's request and paint."""
+    await _arm_append_paint(page, expected_entries)
+    async with page.expect_response(
+        lambda response: response.request.headers.get("hx-target") == "_reader-more"
+    ) as appended:
+        await page.evaluate(
+            """() => {
+                window.__appendStart = performance.now();
+                document.querySelector('#_reader-more').scrollIntoView();
+            }"""
+        )
+    response = await appended.value
+    await response.finished()
+    timing = response.request.timing
+    body = await response.body()
+    await page.wait_for_function("() => window.__appendResult", timeout=10_000)
+    paint = await page.evaluate("() => window.__appendResult")
+    if not all(
+        isinstance(paint.get(key), int | float)
+        for key in ("revealToPaintMs", "requestToPaintMs", "domNodes")
+    ):
+        raise TypeError("append paint result must hold three numbers")
+    timing_recorded = timing["requestStart"] >= 0 and timing["responseEnd"] >= 0
+    return {
+        "append_index": append_index,
+        "page": _page_query_value(response.request.url),
+        "status": response.status,
+        "succeeded": response.status == 200 and timing_recorded,
+        "error": None if timing_recorded else "resource timing unavailable",
+        "http_ms": timing["responseEnd"] - timing["requestStart"],
+        # Starts at the scroll, so it includes up to one 200 ms poll of htmx's
+        # revealed interval before the request leaves the browser.
+        "reveal_to_paint_ms": paint["revealToPaintMs"],
+        "request_to_paint_ms": paint["requestToPaintMs"],
+        "dom_nodes": int(paint["domNodes"]),
+        "response_bytes": len(body),
+    }
+
+
+async def _scroll_two_frames_ms(page: Page) -> float:
+    value = await page.evaluate(
+        """() => new Promise(resolve => {
+            window.scrollBy(0, -4000);
+            const first = performance.now();
+            requestAnimationFrame(() => requestAnimationFrame(
+                () => resolve(performance.now() - first)
+            ));
+        })"""
+    )
+    if not isinstance(value, int | float):
+        raise TypeError("scroll frame duration must be numeric")
+    return float(value)
+
+
+async def test_real_chrome_scroll_append_walk(
+    database_resources: DatabaseResources,
+    server_search_settings: Settings,
+) -> None:
+    fixture = build_scale_fixture(5_000)
+    seeded = await seed_initial_corpus(
+        database_resources.session_factory, fixture.document
+    )
+    async with database_resources.session() as session:
+        postgres_version = await session.scalar(text("SELECT version()"))
+    application = create_app(server_search_settings)
+    page_errors: list[str] = []
+    hx_requests: list[tuple[str, str | None]] = []
+    samples: list[Sample] = []
+    failures: list[str] = []
+    chrome_version: str | None = None
+    scroll_two_frames_ms: float | None = None
+    lifetime: OwnedBrowserPage | None = None
+    try:
+        with owned_http_server(application) as base_url:
+            async with owned_browser_page(base_url) as lifetime:
+                page = lifetime.page
+                chrome_version = lifetime.browser.version
+                page.on("pageerror", lambda error: page_errors.append(str(error)))
+                page.on(
+                    "request",
+                    lambda request: (
+                        hx_requests.append(
+                            (request.url, request.headers.get("hx-target"))
+                        )
+                        if request.headers.get("hx-request") == "true"
+                        else None
+                    ),
+                )
+                await page.goto(f"/?limit={_APPEND_LIMIT}")
+                await page.wait_for_function(
+                    "expected => document.querySelectorAll("
+                    "'article[data-entry-id]').length === expected",
+                    arg=_APPEND_LIMIT,
+                )
+                await page.wait_for_selector("#_reader-more", state="attached")
+                await refresh_browser_process_ids(lifetime)
+                initial_url = page.url
+                history_length = await page.evaluate("history.length")
+                for append_index in range(1, _APPEND_PAGES + 1):
+                    samples.append(
+                        await _append_sample(
+                            page, append_index, _APPEND_LIMIT * (append_index + 1)
+                        )
+                    )
+                scroll_two_frames_ms = await _scroll_two_frames_ms(page)
+                final_url = page.url
+                final_history_length = await page.evaluate("history.length")
+                entry_count = await page.locator(".entry").count()
+                element_ids = cast(
+                    "list[str]",
+                    await page.locator("[id]").evaluate_all(
+                        "nodes => nodes.map(node => node.id)"
+                    ),
+                )
+                unmerged_groups = cast(
+                    "list[str]",
+                    await page.evaluate(
+                        """() => [...document.querySelectorAll('section.group')]
+                            .filter(section => {
+                                const next = section.nextElementSibling;
+                                return next !== null
+                                    && next.matches('section.group')
+                                    && next.dataset.group === section.dataset.group;
+                            })
+                            .map(section => section.id)"""
+                    ),
+                )
+
+        http_distribution = _metric_distribution(samples, "http_ms")
+        p95_ms = _summary_number(http_distribution, "p95_ms")
+        p99_ms = _summary_number(http_distribution, "p99_ms")
+        expected_entries = _APPEND_LIMIT * (_APPEND_PAGES + 1)
+        appended_targets = [target for _, target in hx_requests]
+        appended_pages = [_page_query_value(url) for url, _ in hx_requests]
+        duplicate_ids = sorted(
+            value for value, count in Counter(element_ids).items() if count > 1
+        )
+        failures.extend(
+            f"append {sample['append_index']} request-to-paint "
+            f"{sample['request_to_paint_ms']} ms exceeded reveal-to-paint "
+            f"{sample['reveal_to_paint_ms']} ms"
+            for sample in samples
+            if sample["request_to_paint_ms"] > sample["reveal_to_paint_ms"]
+        )
+        if appended_targets != ["_reader-more"] * _APPEND_PAGES:
+            failures.append(f"HX request targets were {appended_targets}")
+        if appended_pages != [str(number) for number in range(2, _APPEND_PAGES + 2)]:
+            failures.append(f"appended page numbers were {appended_pages}")
+        if final_url != initial_url:
+            failures.append(f"URL changed from {initial_url} to {final_url}")
+        if final_history_length != history_length:
+            failures.append(
+                f"history length changed from {history_length} "
+                f"to {final_history_length}"
+            )
+        if entry_count != expected_entries:
+            failures.append(
+                f"{entry_count} entries loaded, expected {expected_entries}"
+            )
+        if duplicate_ids:
+            failures.append(f"duplicate element ids: {duplicate_ids}")
+        if unmerged_groups:
+            failures.append(f"sections left unmerged after append: {unmerged_groups}")
+        if page_errors:
+            failures.append(f"page errors: {page_errors}")
+        if http_distribution.get("errors"):
+            failures.append(f"{http_distribution['errors']} appends did not succeed")
+        if p95_ms > 150.0:
+            failures.append(f"append HTTP p95 {p95_ms} ms exceeded 150 ms")
+        if p99_ms > 300.0:
+            failures.append(f"append HTTP p99 {p99_ms} ms exceeded 300 ms")
+    finally:
+        if lifetime is not None:
+            remaining = wait_for_process_exit(lifetime.process_ids)
+            if remaining:
+                failures.append(f"owned Chrome processes remain: {remaining}")
+        path = write_artifact(
+            "browser-append-5000.json",
+            {
+                "size": 5_000,
+                "revision": seeded.revision,
+                "chrome_version": chrome_version,
+                "postgres_version": postgres_version,
+                "environment": environment_record(),
+                "budgets_ms": {"p95": 150, "p99": 300},
+                "method": {
+                    "http_clock": (
+                        "Playwright ResourceTiming requestStart to responseEnd, "
+                        "excluding connect and browser queueing time"
+                    ),
+                    "appends": _APPEND_PAGES,
+                    "warmups": 0,
+                    "first_append_cold": True,
+                    "quantiles": "nearest-rank over successful appends",
+                    "playwright": version("playwright"),
+                    "viewport": {"width": 1200, "height": 900},
+                },
+                "samples": samples,
+                "http_distribution": _metric_distribution(samples, "http_ms"),
+                "reveal_to_paint_distribution": _metric_distribution(
+                    samples, "reveal_to_paint_ms"
+                ),
+                "request_to_paint_distribution": _metric_distribution(
+                    samples, "request_to_paint_ms"
+                ),
+                "dom_nodes": [sample["dom_nodes"] for sample in samples],
+                "scroll_two_frames_ms": scroll_two_frames_ms,
+                "failures": failures,
+            },
+        )
+    if failures:
+        pytest.fail(f"{path}: " + "; ".join(failures))
