@@ -48,9 +48,16 @@ migration readiness, or `/api/corpus` to read the stored document. Corpus and
 reader responses use `Cache-Control: no-store`. An empty migrated database
 returns 503 until `k-recall seed` runs.
 
-The reader requests each search from the current published revision. Its URLs
-preserve `q`, `group`, and `page`; pages contain at most 30 phrases by default.
-Group and result counts are omitted. Related phrase links use
+The reader requests each search from the current published revision. Its URL
+keeps `q`, `group`, and `page`, and a page contains at most 30 phrases by
+default. Scrolling to the end of the loaded phrases, or activating the
+**More phrases** link, requests the next page and appends it after the last
+loaded phrase; the URL, history, search text, and category do not change.
+Without JavaScript, a page after the first shows **First page** and
+**Previous page** links above the first group, and any page with more phrases
+after it ends with a **More phrases** link.
+The header above the phrases shows the published revision's phrase total as
+`N words`. Group and result counts are omitted. Related phrase links use
 `/entries/{entry_id}` so they work without JavaScript. A raw `#entry-id` hash
 can select a phrase already on the loaded page. JavaScript requests an off-page
 target, but a raw off-page hash cannot work without JavaScript because the
