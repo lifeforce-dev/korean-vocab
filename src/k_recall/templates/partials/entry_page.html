@@ -29,6 +29,7 @@ wrapper would nest each page inside the previous one.
 {% endfor %}
 {% if next_url %}
   <div id="_reader-more" class="more">
-    <a rel="next" href="{{ next_url }}" hx-get="{{ next_url }}" hx-target="#_reader-more" hx-swap="outerHTML" hx-trigger="click, reader-more" hx-sync="#_reader-page:abort" hx-indicator="#_reader-more">More phrases</a>
+    <a rel="next" href="{{ next_url }}" hx-get="{{ next_url }}" hx-target="#_reader-more" hx-swap="outerHTML" hx-trigger="revealed, click, reader-more" hx-sync="#_reader-page:abort" hx-indicator="#_reader-more">More phrases</a>
+    <span class="pending-spinner" aria-hidden="true"></span>
   </div>
 {% endif %}

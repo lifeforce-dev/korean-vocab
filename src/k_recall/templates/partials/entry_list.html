@@ -4,7 +4,9 @@ Context:
 - q: str containing the raw search text.
 - selected_group: str | None for the active group filter.
 - page: int and limit: int for this bounded page.
-- has_more: bool indicating whether a next page exists.
+- has_more: bool indicating whether a next page exists. After an append
+  app.js rewrites only data-has-more; the other data attributes keep
+  describing the first loaded page.
 - group_runs: list[tuple[GroupSummary, tuple[SearchMatch, ...], str]] in rank order.
 - reference_labels: dict[str, EntryLabel] for references on this page.
 - reference_urls: dict[str, str] for direct reference navigation.

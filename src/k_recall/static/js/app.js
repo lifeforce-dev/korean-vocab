@@ -1,6 +1,9 @@
 const resultSelector = "#_reader-phrasebook-list";
+const sentinelSelector = "#_reader-more";
 const sourceIntents = new WeakMap();
 const requestIntents = new WeakMap();
+// The generation of the intent that rendered each list root.
+const rootGenerations = new WeakMap();
 // A request that finishes sooner than this never shows the spinner.
 const spinnerDelay = 50;
 // The spinner keeps turning this long after a reply, so a request that starts
@@ -67,6 +70,12 @@ function currentIntent(event) {
   return intent?.generation === generation ? intent : null;
 }
 
+// A failed intent leaves the root it did not replace, so that root can append.
+function restoreRootGeneration(intent) {
+  const root = results();
+  if (root) rootGenerations.set(root, intent.generation);
+}
+
 function showFailure(intent) {
   const alert = document.createElement("div");
   alert.className = "reader-error";
@@ -76,10 +85,14 @@ function showFailure(intent) {
   const retry = document.createElement("a");
   retry.href = intent.url;
   retry.dataset.readerRetry = "";
+  if (intent.append) retry.dataset.readerAppend = "";
   retry.textContent = "Retry request";
   alert.append(message, retry);
   notifications().replaceChildren(alert);
-  setPending(false);
+  if (!intent.append) {
+    restoreRootGeneration(intent);
+    setPending(false);
+  }
   measureBar();
 }
 
@@ -102,6 +115,44 @@ function focusEntry(entryId, intentGeneration) {
   highlightTimer = window.setTimeout(() => {
     if (generation === intentGeneration) entry.classList.remove("is-highlighted");
   }, 2000);
+}
+
+function settleAppend(intent) {
+  // HTMX fires htmx:afterSwap once per top-level node of the appended fragment.
+  if (intent.settled) return;
+  intent.settled = true;
+  const root = results();
+  const previous = intent.previousSection;
+  const first = previous.nextElementSibling;
+  const firstArticle = first?.querySelector("article[data-entry-id]") ?? null;
+  if (first?.matches("section.group") && previous.matches("section.group")
+      && first.dataset.group === previous.dataset.group) {
+    const moved = first.querySelectorAll(":scope > article");
+    previous.append(...moved);
+    first.remove();
+    // The merge moves these articles out before HTMX's settle task runs, so
+    // that task walks a detached empty section and never processes them.
+    for (const article of moved) window.htmx.process(article);
+  }
+  root.dataset.hasMore = root.querySelector(sentinelSelector) ? "true" : "false";
+  if (intent.sentinelOwnedFocus && firstArticle) {
+    firstArticle.tabIndex = -1;
+    firstArticle.focus({ preventScroll: true });
+    firstArticle.scrollIntoView({ behavior: "auto", block: "nearest" });
+  }
+}
+
+// HTMX fires revealed for a sentinel that is in view while the swap's own XHR
+// still occupies the body, hx-sync drops that request, and data-hx-revealed
+// stops a second reveal, so the swap re-triggers it once the XHR is released.
+function retrySpentReveal(root, rootGeneration) {
+  if (rootGeneration !== generation || !root.isConnected) return;
+  const link = root.querySelector(`${sentinelSelector} a`);
+  if (!link?.hasAttribute("data-hx-revealed")) return;
+  const rect = link.getBoundingClientRect();
+  if (rect.top < window.innerHeight && rect.bottom >= 0) {
+    window.htmx.trigger(link, "reader-more");
+  }
 }
 
 function requestUrl(url, historyMode = "push") {
@@ -213,13 +264,25 @@ for (const eventName of ["click", "auxclick"]) {
   document.addEventListener(eventName, (event) => {
     if (!(event.target instanceof Element)) return;
     if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) return;
-    const link = event.target.closest(`a[href][hx-get][hx-target="${resultSelector}"]`);
+    const link = event.target.closest(
+      `a[href][hx-get][hx-target="${resultSelector}"], a[href][hx-get][hx-target="${sentinelSelector}"]`,
+    );
     // HTMX cancels non-boosted anchor defaults before its confirmation event.
     if (link) event.stopPropagation();
   }, { capture: true });
 }
 
 document.addEventListener("htmx:confirm", (event) => {
+  if (event.detail.target?.id === "_reader-more") {
+    const root = results();
+    const sentinel = event.detail.elt;
+    if (isComposing || rootGenerations.get(root) !== generation || !root.contains(sentinel)) {
+      event.preventDefault();
+      return;
+    }
+    sourceIntents.set(sentinel, { generation, append: true, sentinel, url: null });
+    return;
+  }
   if (event.detail.target?.id !== "_reader-phrasebook-list") return;
   const source = event.detail.elt;
   if (isComposing && source === search()?.form) {
@@ -281,7 +344,11 @@ for (const eventName of ["htmx:beforeOnLoad", "htmx:beforeSwap"]) {
       event.detail.target = notifications();
       event.detail.swapOverride = "innerHTML swap:0 settle:0";
     } else if (eventName === "htmx:beforeSwap" && event.detail.shouldSwap) {
-      intent.shouldFocusPage = intent.paginationLink === document.activeElement;
+      if (intent.append) {
+        intent.sentinelOwnedFocus = document.activeElement === intent.sentinel;
+        // The last section before #_reader-more, which the appended nodes follow.
+        intent.previousSection = intent.sentinel.closest(sentinelSelector).previousElementSibling;
+      } else intent.shouldFocusPage = intent.paginationLink === document.activeElement;
     }
   });
 }
@@ -290,11 +357,18 @@ document.addEventListener("htmx:afterSwap", (event) => {
   const intent = currentIntent(event);
   if (!intent) return;
   if (event.detail.failed) {
+    restoreRootGeneration(intent);
     measureBar();
+    return;
+  }
+  if (intent.append) {
+    settleAppend(intent);
     return;
   }
   if (event.target.id !== "_reader-phrasebook-list") return;
   const root = results();
+  rootGenerations.set(root, intent.generation);
+  window.setTimeout(() => retrySpentReveal(root, intent.generation), 0);
   updateControls(root);
   recordAddress(intent, root);
   if (root.dataset.targetId) focusEntry(root.dataset.targetId, intent.generation);
@@ -306,7 +380,8 @@ document.addEventListener("htmx:afterSwap", (event) => {
 });
 
 document.addEventListener("htmx:afterRequest", (event) => {
-  if (currentIntent(event)) setPending(false);
+  const intent = currentIntent(event);
+  if (intent && !intent.append) setPending(false);
 });
 
 for (const eventName of ["htmx:sendError", "htmx:timeout"]) {
@@ -338,6 +413,12 @@ document.addEventListener("click", (event) => {
   const retry = event.target.closest("[data-reader-retry]");
   if (retry && notifications().contains(retry) && !event.ctrlKey && !event.metaKey && event.button === 0) {
     event.preventDefault();
+    if (retry.dataset.readerAppend !== undefined) {
+      notifications().replaceChildren();
+      const sentinel = results().querySelector(`${sentinelSelector} a`);
+      if (sentinel) window.htmx.trigger(sentinel, "reader-more");
+      return;
+    }
     requestUrl(retry.href);
   }
 });
@@ -370,6 +451,7 @@ function initialize() {
   measureBar();
   if (!results()) return;
   window.history.replaceState({ reader: true }, "", window.location.href);
+  rootGenerations.set(results(), generation);
   if (window.location.hash.length > 1) {
     if (results().dataset.targetId === window.location.hash.slice(1)) {
       focusEntry(results().dataset.targetId, generation);

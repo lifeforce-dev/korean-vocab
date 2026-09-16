@@ -468,6 +468,21 @@ a:focus-visible,
   margin-top: 2rem;
 }
 
+/* Shows only after the same 50 ms the bar spinner waits, so a fast append
+   never blinks it, and fades out the way .pending does. */
+.more .pending-spinner {
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 160ms ease-out, visibility 0s linear 160ms;
+}
+
+.more.htmx-request .pending-spinner {
+  visibility: visible;
+  opacity: 1;
+  transition: opacity 0s linear 50ms, visibility 0s linear 50ms;
+  animation-play-state: running;
+}
+
 .reader-error {
   display: grid;
   gap: 0.75rem;

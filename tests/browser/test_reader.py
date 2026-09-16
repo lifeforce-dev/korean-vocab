@@ -6,6 +6,7 @@ import re
 import socket
 from collections.abc import AsyncGenerator, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from itertools import pairwise
 from os import getpid
 from threading import Thread
 from typing import Literal
@@ -47,6 +48,12 @@ COLLISION_ENTRY_IDS = (
     "reader-search",
     "a" * 64,
 )
+SENTINEL_CONFIRMS = """
+window.readerConfirms = 0;
+document.addEventListener('htmx:confirm', event => {
+  if (event.detail.target?.id === '_reader-more') window.readerConfirms += 1;
+});
+"""
 logger = logging.getLogger(__name__)
 
 
@@ -92,6 +99,7 @@ async def _browser_page(
     base_url: str,
     *,
     width: int = 1200,
+    height: int = 900,
     reduced_motion: Literal["reduce", "no-preference"] = "no-preference",
     java_script_enabled: bool = True,
 ) -> AsyncGenerator[Page]:
@@ -99,7 +107,7 @@ async def _browser_page(
         browser = await playwright.chromium.launch(channel="chrome")
         context = await browser.new_context(
             base_url=base_url,
-            viewport={"width": width, "height": 900},
+            viewport={"width": width, "height": height},
             reduced_motion=reduced_motion,
             java_script_enabled=java_script_enabled,
         )
@@ -113,6 +121,38 @@ async def _browser_page(
         finally:
             await context.close()
             await browser.close()
+
+
+def _record_appends(page: Page) -> list[str]:
+    """Collect the URL of every request HTMX sends for the "More phrases" link."""
+    appends: list[str] = []
+    page.on(
+        "request",
+        lambda request: (
+            appends.append(request.url)
+            if request.headers.get("hx-target") == "_reader-more"
+            else None
+        ),
+    )
+    return appends
+
+
+async def _open_reader_without_auto_append(page: Page, url: str) -> list[str]:
+    """Open url and prove the "More phrases" link starts below the fold."""
+    appends = _record_appends(page)
+    await page.goto(url)
+    more = page.locator("#_reader-more")
+    await expect(more).to_have_count(1)
+    await expect(more).not_to_be_in_viewport()
+    assert appends == []
+    return appends
+
+
+async def _suppress_reveal(page: Page) -> None:
+    """Set HTMX's data-hx-revealed marker so a scroll or focus cannot append."""
+    await page.locator("#_reader-more a").evaluate(
+        "element => element.setAttribute('data-hx-revealed', 'true')"
+    )
 
 
 async def _assert_keyboard_focus_visible(page: Page, target: Locator) -> None:
@@ -761,7 +801,7 @@ async def _assert_reader_page(
     assert parse_qs(address.query, keep_blank_values=True) == parameters
 
 
-@pytest.mark.parametrize("link_kind", ["group", "target"])
+@pytest.mark.parametrize("link_kind", ["group", "target", "more"])
 @pytest.mark.parametrize("click_kind", ["modifier", "middle"])
 async def test_server_modified_links_open_native_pages_and_preserve_reader(
     server_browser_url: str,
@@ -769,8 +809,10 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
     link_kind: str,
     click_kind: str,
 ) -> None:
-    async with _browser_page(server_browser_url) as page:
-        await page.goto("/?group=connectors&limit=1")
+    async with _browser_page(server_browser_url, height=400) as page:
+        appends = await _open_reader_without_auto_append(
+            page, "/?group=connectors&limit=1"
+        )
         await page.get_by_role("button", name="Refresh words").click()
         await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
             "aria-busy", "false"
@@ -784,11 +826,16 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
                 else None
             ),
         )
+        # The refresh installed a fresh sentinel, and scrolling to any link
+        # below the fold reveals it.
+        await _suppress_reveal(page)
         match link_kind:
             case "group":
                 link = page.locator('.chips .chip[data-group="reactions"]')
             case "target":
                 link = page.locator("#geureonikka a.entry-link").first
+            case "more":
+                link = page.locator("#_reader-more a")
             case _:
                 pytest.fail(f"Unknown link kind {link_kind}")
         await link.evaluate(
@@ -819,6 +866,18 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
                 assert address.path == "/entries/geuraeseo"
                 assert address.fragment == "geuraeseo"
                 assert parse_qs(address.query) == {"revision": [str(seeded_revision)]}
+            elif link_kind == "more":
+                await _assert_reader_page(
+                    opened_page,
+                    entry_ids=["geuraeseo"],
+                    query="",
+                    group="connectors",
+                    page_number=2,
+                    limit=1,
+                    revision=seeded_revision,
+                    has_more=True,
+                    url_revision=seeded_revision,
+                )
             else:
                 await _assert_reader_page(
                     opened_page,
@@ -839,6 +898,7 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
             await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
                 "aria-busy", "false"
             )
+            assert appends == []
         finally:
             await opened_page.close()
 
@@ -847,8 +907,10 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
 async def test_server_keyboard_pagination_focus_and_history(
     server_browser_url: str, seeded_revision: int, width: int
 ) -> None:
-    async with _browser_page(server_browser_url, width=width) as page:
-        await page.goto("/?q=geu&group=connectors&page=3&limit=1")
+    async with _browser_page(server_browser_url, width=width, height=400) as page:
+        appends = await _open_reader_without_auto_append(
+            page, "/?q=geu&group=connectors&page=3&limit=1"
+        )
         for link_name, page_number, entry_id in (
             ("Previous page", 2, "geuraeseo"),
             ("First page", 1, "geureonikka"),
@@ -894,14 +956,38 @@ async def test_server_keyboard_pagination_focus_and_history(
                 revision=seeded_revision,
                 has_more=True,
             )
+        await page.locator('.chips .chip[data-group="reactions"]').click()
+        for direction, group, entry_ids, page_number, has_more in (
+            ("chip", "reactions", [], 1, False),
+            ("back", "connectors", ["geuraeseo"], 2, True),
+            ("forward", "reactions", [], 1, False),
+        ):
+            if direction == "back":
+                await page.go_back()
+            elif direction == "forward":
+                await page.go_forward()
+            await _assert_reader_page(
+                page,
+                entry_ids=entry_ids,
+                query="geu",
+                group=group,
+                page_number=page_number,
+                limit=1,
+                revision=seeded_revision,
+                has_more=has_more,
+            )
+        assert appends == []
         assert await page.evaluate("window.__cspViolations") == []
 
 
 async def test_server_held_page_preserves_input_focus_and_selection(
     server_browser_url: str, seeded_revision: int
 ) -> None:
-    async with _browser_page(server_browser_url) as page:
-        await page.goto("/?q=geu&group=connectors&page=2&limit=1")
+    async with _browser_page(server_browser_url, height=400) as page:
+        appends = await _open_reader_without_auto_append(
+            page, "/?q=geu&group=connectors&page=2&limit=1"
+        )
+        await _suppress_reveal(page)
         arrived = await hold_reader_responses(page, server_browser_url)
         previous_page = page.get_by_role("link", name="Previous page")
         await previous_page.focus()
@@ -935,6 +1021,7 @@ async def test_server_held_page_preserves_input_focus_and_selection(
             "aria-busy", "false"
         )
         assert arrived.empty()
+        assert appends == []
 
 
 async def test_server_stale_revision_page_retains_focused_link(
@@ -943,8 +1030,10 @@ async def test_server_stale_revision_page_retains_focused_link(
     seed_document: CorpusDocument,
     seeded_revision: int,
 ) -> None:
-    async with _browser_page(server_browser_url) as page:
-        await page.goto("/?q=geu&group=connectors&page=2&limit=1")
+    async with _browser_page(server_browser_url, height=400) as page:
+        appends = await _open_reader_without_auto_append(
+            page, "/?q=geu&group=connectors&page=2&limit=1"
+        )
         changed = seed_document.model_copy(deep=True)
         changed.entries[0].gloss = "Updated connector"
         changed.entries.append(
@@ -971,6 +1060,51 @@ async def test_server_stale_revision_page_retains_focused_link(
         await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
             "aria-busy", "false"
         )
+        # The failed page request left the list it did not replace on screen, so
+        # that list still appends, and the pinned revision answers with a 409.
+        async with page.expect_response(
+            lambda response: response.request.headers.get("hx-target") == "_reader-more"
+        ) as appended:
+            await page.locator("#_reader-more").scroll_into_view_if_needed()
+        assert (await appended.value).status == 409
+        await expect(page.get_by_role("alert")).to_contain_text("phrasebook changed")
+        assert len(appends) == 1
+
+
+async def test_server_stale_revision_append_keeps_content_and_focus(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+    seeded_revision: int,
+) -> None:
+    async with _browser_page(server_browser_url, height=400) as page:
+        await _open_reader_without_auto_append(page, "/?q=geu&group=connectors&limit=1")
+        await _suppress_reveal(page)
+        changed = seed_document.model_copy(deep=True)
+        changed.entries[0].gloss = "Updated connector"
+        changed.entries.append(
+            changed.entries[-1].model_copy(deep=True, update={"id": "extra-entry"})
+        )
+        revision = await _publish_fixture(
+            database_resources, changed, "Stale keyboard append"
+        )
+        result = page.locator("#_reader-phrasebook-list")
+        word_count = page.locator("#_reader-word-count")
+        sentinel = page.locator("#_reader-more a")
+        await sentinel.focus()
+        await sentinel.press("Enter")
+        await expect(page.get_by_role("alert")).to_contain_text("phrasebook changed")
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator(".entry").first).to_have_id("geureonikka")
+        await expect(sentinel).to_be_focused()
+        await expect(word_count).to_have_text("18 words")
+        await expect(result).to_have_attribute("data-revision", str(seeded_revision))
+        # Appends never write aria-busy, so the attribute is absent, not "false".
+        await expect(result).not_to_have_attribute("aria-busy", "true")
+        await page.get_by_role("link", name="Refresh words").click()
+        await expect(result).to_have_attribute("data-revision", str(revision))
+        await expect(word_count).to_have_text("19 words")
+        assert await page.evaluate("window.__cspViolations") == []
 
 
 @pytest.mark.parametrize(
@@ -988,9 +1122,12 @@ async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
     older: str,
     newer: str,
 ) -> None:
-    async with _browser_page(server_browser_url) as page:
+    async with _browser_page(server_browser_url, height=400) as page:
         await page.add_init_script(LATE_CANCELLED_RESPONSES)
-        await page.goto("/?group=connectors&limit=1")
+        appends = await _open_reader_without_auto_append(
+            page, "/?group=connectors&limit=1"
+        )
+        await _suppress_reveal(page)
         arrived = await hold_reader_responses(page, server_browser_url)
         await _reader_action(page, older)
         old_response = await asyncio.wait_for(arrived.get(), timeout=5)
@@ -1042,6 +1179,7 @@ async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
             await expect(page.locator("#geuraeseo")).to_be_focused()
         elif newer == "search":
             await expect(page.locator("#_reader-search")).to_be_focused()
+        assert appends == []
         assert await page.evaluate("window.__cspViolations") == []
 
 
@@ -1051,11 +1189,14 @@ async def test_server_input_invalidates_a_reply_before_debounce_or_composition_e
     seed_document: CorpusDocument,
 ) -> None:
     await seed_initial_corpus(database_resources.session_factory, seed_document)
-    async with _browser_page(server_browser_url) as page:
+    async with _browser_page(server_browser_url, height=400) as page:
         await page.add_init_script(LATE_CANCELLED_RESPONSES)
         await page.clock.install(time=0)
         await page.clock.pause_at(1000)
-        await page.goto("/?group=connectors&limit=1")
+        appends = await _open_reader_without_auto_append(
+            page, "/?group=connectors&limit=1"
+        )
+        await _suppress_reveal(page)
         arrived = await hold_reader_responses(page, server_browser_url)
         search = page.locator("#_reader-search")
         for is_composition in (False, True):
@@ -1091,6 +1232,7 @@ async def test_server_input_invalidates_a_reply_before_debounce_or_composition_e
         await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
             "aria-busy", "false"
         )
+        assert appends == []
 
 
 async def test_server_error_stays_visible_after_scrolling_a_loaded_page(
@@ -1107,3 +1249,255 @@ async def test_server_error_stays_visible_after_scrolling_a_loaded_page(
         await expect(page.get_by_role("alert")).to_be_in_viewport()
         await expect(page.locator(".entry")).to_have_count(18)
         await expect(page.get_by_role("link", name="Retry request")).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    ("width", "motion"), [(1200, "no-preference"), (380, "reduce")]
+)
+async def test_server_scroll_appends_pages_in_order(
+    server_browser_url: str,
+    seed_document: CorpusDocument,
+    seeded_revision: int,
+    width: int,
+    motion: Literal["reduce", "no-preference"],
+) -> None:
+    async with _browser_page(
+        server_browser_url, width=width, reduced_motion=motion
+    ) as page:
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        requests: list[tuple[str | None, str]] = []
+        page.on(
+            "request",
+            lambda request: (
+                requests.append((request.headers.get("hx-target"), request.url))
+                if request.headers.get("hx-request") == "true"
+                else None
+            ),
+        )
+        await page.goto("/?limit=1")
+        word_count = page.locator("#_reader-word-count")
+        await expect(word_count).to_have_text("18 words")
+        initial_url = page.url
+        history_length = await page.evaluate("window.history.length")
+        sentinel_link = page.locator("#_reader-more a")
+        if await sentinel_link.count():
+            link_box = await sentinel_link.bounding_box()
+            assert link_box is not None
+            assert link_box["x"] + link_box["width"] <= await page.evaluate(
+                "window.innerWidth"
+            )
+        for _ in range(len(seed_document.entries) + 1):
+            if await page.locator("#_reader-more").count() == 0:
+                break
+            loaded = await page.locator(".entry").count()
+            await page.evaluate(
+                "document.querySelector('#_reader-more')"
+                "?.scrollIntoView({block: 'end'})"
+            )
+            await page.wait_for_function(
+                "count => document.querySelectorAll('.entry').length > count"
+                " || !document.querySelector('#_reader-more')",
+                arg=loaded,
+            )
+        else:
+            pytest.fail(
+                f"#_reader-more outlasted {len(seed_document.entries) + 1} appends"
+            )
+        assert await page.locator(".entry").evaluate_all(
+            "nodes => nodes.map(node => node.id)"
+        ) == [entry.id for entry in seed_document.entries]
+        await expect(page.locator(".group")).to_have_count(7)
+        ids = await page.locator("[id]").evaluate_all(
+            "nodes => nodes.map(node => node.id)"
+        )
+        assert len(ids) == len(set(ids))
+        result = page.locator("#_reader-phrasebook-list")
+        await expect(result).to_have_attribute("data-has-more", "false")
+        await expect(result).to_have_attribute("data-page", "1")
+        pages = len(seed_document.entries)
+        assert [target for target, _ in requests] == ["_reader-more"] * (pages - 1)
+        assert [parse_qs(urlsplit(url).query)["page"][0] for _, url in requests] == [
+            str(number) for number in range(2, pages + 1)
+        ]
+        assert page.url == initial_url
+        assert await page.evaluate("window.history.length") == history_length
+        await expect(word_count).to_have_text("18 words")
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert errors == []
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_swap_with_visible_sentinel_still_appends(
+    server_browser_url: str, seeded_revision: int
+) -> None:
+    async with _browser_page(server_browser_url) as page:
+        appends = _record_appends(page)
+        await page.goto("/?group=slang&limit=1")
+        await expect(page.locator("#_reader-more")).to_have_count(0)
+        await page.locator('.chips .chip[data-group="connectors"]').click()
+        await page.wait_for_function(
+            "() => document.querySelectorAll('.entry').length >= 2"
+        )
+        requested = [int(parse_qs(urlsplit(url).query)["page"][0]) for url in appends]
+        assert requested[0] == 2
+        assert all(earlier < later for earlier, later in pairwise(requested))
+        address = urlsplit(page.url)
+        assert address.path == "/"
+        assert parse_qs(address.query) == {
+            "group": ["connectors"],
+            "page": ["1"],
+            "limit": ["1"],
+        }
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_keyboard_append_focuses_first_new_entry(
+    server_browser_url: str, seeded_revision: int
+) -> None:
+    async with _browser_page(server_browser_url, height=400) as page:
+        appends = await _open_reader_without_auto_append(page, "/?limit=2")
+        await _suppress_reveal(page)
+        initial_url = page.url
+        await expect(page.locator("#_reader-more .pending-spinner")).to_be_hidden()
+        await _assert_keyboard_focus_visible(page, page.locator("#_reader-more a"))
+        await page.keyboard.press("Enter")
+        await expect(page.locator(".entry")).to_have_count(4)
+        appended = page.locator("#geureom")
+        await expect(appended).to_be_focused()
+        await expect(appended).not_to_have_class(re.compile(r"\bis-highlighted\b"))
+        assert await appended.evaluate(
+            "element => element.getBoundingClientRect().top >= "
+            "document.querySelector('.bar').getBoundingClientRect().bottom"
+        )
+        await expect(page.locator("#_reader-more")).to_have_count(1)
+        assert page.url == initial_url
+        assert len(appends) == 1
+        # An appended entry keeps the HTMX attributes on its related links, so
+        # following one swaps the list instead of loading a new document.
+        await page.evaluate("window.savedDocument = true")
+        await page.locator("#geureom a.entry-link").first.click()
+        await expect(page.locator("#geureomyeon")).to_be_focused()
+        assert await page.evaluate("window.savedDocument === true")
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_typing_discards_an_append_in_flight(
+    server_browser_url: str,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+    async with _browser_page(server_browser_url) as page:
+        await page.add_init_script(LATE_CANCELLED_RESPONSES)
+        arrived = await hold_reader_responses(page, server_browser_url)
+        await page.goto("/?limit=1")
+        await expect(page.locator("#_reader-more")).to_be_in_viewport()
+        held_append = await asyncio.wait_for(arrived.get(), timeout=5)
+        await expect(page.locator("#_reader-more .pending-spinner")).to_be_visible()
+        await page.locator("#_reader-search").fill("exactly")
+        held_search = await asyncio.wait_for(arrived.get(), timeout=5)
+        held_search.set()
+        await page.wait_for_function("() => window.readerLoads.length === 1")
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator(".entry").first).to_have_id("maja")
+        result = page.locator("#_reader-phrasebook-list")
+        accepted_html = await result.inner_html()
+        held_append.set()
+        await page.wait_for_function("() => window.readerLoads.length === 2")
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator(".group")).to_have_count(1)
+        assert await result.inner_html() == accepted_html
+        await expect(result).to_have_attribute("aria-busy", "false")
+        await expect(page.get_by_role("alert")).to_have_count(0)
+        # The search reply left its own sentinel in view, so app.js re-triggered
+        # that reveal; release the append it sent.
+        follow_up = await asyncio.wait_for(arrived.get(), timeout=5)
+        follow_up.set()
+        await page.wait_for_function("() => window.readerLoads.length === 3")
+        await expect(page.locator(".entry")).to_have_count(2)
+
+
+async def test_server_append_does_not_abort_a_search_in_flight(
+    server_browser_url: str, seeded_revision: int
+) -> None:
+    async with _browser_page(server_browser_url, height=400) as page:
+        await page.add_init_script(LATE_CANCELLED_RESPONSES)
+        await page.add_init_script(SENTINEL_CONFIRMS)
+        appends = await _open_reader_without_auto_append(
+            page, "/?group=connectors&limit=1"
+        )
+        arrived = await hold_reader_responses(page, server_browser_url)
+        await page.locator("#_reader-search").fill("geu")
+        held_search = await asyncio.wait_for(arrived.get(), timeout=5)
+        await page.locator("#_reader-more").scroll_into_view_if_needed()
+        await page.evaluate(
+            "window.htmx.trigger(document.querySelector('#_reader-more a'),"
+            " 'reader-more')"
+        )
+        await page.wait_for_function("() => window.readerConfirms >= 1")
+        assert arrived.empty()
+        assert appends == []
+        held_search.set()
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator(".entry").first).to_have_id("geureonikka")
+        assert await page.evaluate("window.readerLoads.length") == 1
+
+
+async def test_server_failed_append_offers_retry_that_appends(
+    server_browser_url: str, seeded_revision: int
+) -> None:
+    async with _browser_page(server_browser_url, height=400) as page:
+        await _open_reader_without_auto_append(page, "/?limit=1")
+        await _suppress_reveal(page)
+        initial_url = page.url
+        await page.evaluate(
+            "window.savedRoot = document.querySelector('#_reader-phrasebook-list')"
+        )
+        result = page.locator("#_reader-phrasebook-list")
+        sentinel = page.locator("#_reader-more a")
+        await page.context.set_offline(True)
+        await sentinel.focus()
+        await sentinel.press("Enter")
+        await expect(page.get_by_role("alert")).to_contain_text("Request failed")
+        await expect(page.get_by_role("link", name="Retry request")).to_be_visible()
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(result).not_to_have_attribute("aria-busy", "true")
+        await page.context.set_offline(False)
+        await page.get_by_role("link", name="Retry request").click()
+        await expect(page.get_by_role("alert")).to_have_count(0)
+        await expect(page.locator(".entry")).to_have_count(2)
+        assert await page.evaluate(
+            "document.querySelector('#_reader-phrasebook-list') === window.savedRoot"
+        )
+        assert page.url == initial_url
+        assert await page.evaluate("window.__cspViolations") == []
+
+
+async def test_server_composition_blocks_an_append(
+    server_browser_url: str, seeded_revision: int
+) -> None:
+    async with _browser_page(server_browser_url, height=400) as page:
+        await page.add_init_script(SENTINEL_CONFIRMS)
+        appends = await _open_reader_without_auto_append(page, "/?limit=1")
+        await page.locator("#_reader-search").evaluate(
+            "element => element.dispatchEvent(new CompositionEvent("
+            "'compositionstart', {bubbles: true}))"
+        )
+        # A whole-list swap that completes during the composition records the
+        # current generation on the root, leaving isComposing as the only gate.
+        await page.locator('.chips .chip[data-group="connectors"]').click()
+        await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
+            "data-group", "connectors"
+        )
+        await page.locator("#_reader-more").scroll_into_view_if_needed()
+        await page.evaluate(
+            "window.htmx.trigger(document.querySelector('#_reader-more a'),"
+            " 'reader-more')"
+        )
+        await page.wait_for_function("() => window.readerConfirms >= 1")
+        assert appends == []
+        await expect(page.locator(".entry")).to_have_count(1)
+        await expect(page.locator("#_reader-more")).not_to_have_class(
+            re.compile(r"\bhtmx-request\b")
+        )
