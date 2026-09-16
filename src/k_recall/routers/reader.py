@@ -38,10 +38,11 @@ READER_HEADERS: dict[str, str] = {
         "img-src 'self'; base-uri 'none'; form-action 'self'; "
         "frame-ancestors 'none'"
     ),
-    "Vary": "HX-Request, X-Asset-Version",
+    "Vary": "HX-Request, HX-Target, X-Asset-Version",
 }
 
 type HxRequest = Annotated[str | None, Header(alias="HX-Request")]
+type HxTarget = Annotated[str | None, Header(alias="HX-Target")]
 type QueryRevision = Annotated[int | None, Query(ge=1, le=MAX_REVISION)]
 type EntryId = Annotated[
     str,
@@ -62,6 +63,7 @@ async def reader_endpoint(
     request: Request,
     session: SessionDependency,
     hx_request: HxRequest = None,
+    hx_target: HxTarget = None,
     q: str = "",
     group: str | None = None,
     page: str = "1",
@@ -89,9 +91,12 @@ async def reader_endpoint(
         session, search_request, clear_missing_group=refresh
     )
     context = _page_context(request, search_page)
-    template_name = (
-        "partials/entry_list.html" if hx_request == "true" else "pages/phrasebook.html"
-    )
+    if hx_request != "true":
+        template_name = "pages/phrasebook.html"
+    elif hx_target == "_reader-more":
+        template_name = "partials/entry_page.html"
+    else:
+        template_name = "partials/entry_list.html"
     return templates.TemplateResponse(
         request=request,
         name=template_name,
@@ -237,7 +242,7 @@ def _page_context(request: Request, page: SearchPage) -> dict[str, object]:
         "has_more": page.has_more,
         "groups": page.groups,
         "entry_count": page.entry_count,
-        "group_runs": group_match_runs(page.groups, page.matches),
+        "group_runs": group_match_runs(page.groups, page.matches, page.page),
         "reference_labels": reference_labels,
         "reference_urls": _reference_urls(request, page.revision, reference_labels),
         "group_urls": {

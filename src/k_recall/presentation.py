@@ -45,12 +45,12 @@ def example_segments(
 
 
 def group_match_runs(
-    groups: tuple[GroupSummary, ...], matches: tuple[SearchMatch, ...]
+    groups: tuple[GroupSummary, ...], matches: tuple[SearchMatch, ...], page: int
 ) -> list[GroupMatchRun]:
-    """Group only adjacent ranked matches so their global order remains intact."""
+    """Group adjacent ranked matches; page keeps section ids unique across appends."""
     groups_by_id = {group.id: group for group in groups}
     return [
-        (groups_by_id[group_id], tuple(run), f"_group-{group_id}-{index}")
+        (groups_by_id[group_id], tuple(run), f"_group-{group_id}-{page}-{index}")
         for index, (group_id, run) in enumerate(
             groupby(matches, key=lambda match: match.entry.group), start=1
         )

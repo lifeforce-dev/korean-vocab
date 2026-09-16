@@ -52,7 +52,7 @@ class _ReaderLinks(HTMLParser):
 
 def _assert_reader_headers(response: Response) -> None:
     assert response.headers["cache-control"] == "no-store"
-    assert response.headers["vary"] == "HX-Request, X-Asset-Version"
+    assert response.headers["vary"] == "HX-Request, HX-Target, X-Asset-Version"
     policy = {
         words[0]: set(words[1:])
         for directive in response.headers["content-security-policy"].split(";")
@@ -89,7 +89,7 @@ async def test_page_hrefs_preserve_filters_limit_and_revision_after_publication(
     )
     links = _ReaderLinks(response.text).links
 
-    for label, page in (("Next page", 3), ("Previous page", 1), ("First page", 1)):
+    for label, page in (("More phrases", 3), ("Previous page", 1), ("First page", 1)):
         href = links[label]
         assert parse_qs(urlsplit(href).query) == {
             "q": [query],
@@ -106,7 +106,7 @@ async def test_page_hrefs_preserve_filters_limit_and_revision_after_publication(
         )
 
     await _publish_fixture(database_resources, document, "Advance head")
-    stale = await server_search_client.get(links["Next page"])
+    stale = await server_search_client.get(links["More phrases"])
     assert stale.status_code == 409
     _assert_reader_headers(stale)
 
@@ -144,7 +144,7 @@ async def test_navigation_and_htmx_share_one_published_revision(
         assert response.status_code == 200
         _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
-        assert response.headers["vary"] == "HX-Request, X-Asset-Version"
+        assert response.headers["vary"] == "HX-Request, HX-Target, X-Asset-Version"
         assert response.headers["content-security-policy"].startswith(
             "default-src 'self'; script-src 'self'"
         )
@@ -406,7 +406,9 @@ async def test_unknown_groups_render_with_the_css_fallback(
     response = await api_client.get("/")
     styles = await api_client.get("/static/css/styles.css")
 
-    assert re.search(r'id="_group-new-group-\d+" data-group="new-group"', response.text)
+    assert re.search(
+        r'id="_group-new-group-1-\d+" data-group="new-group"', response.text
+    )
     assert 'data-entry-id="new-entry" data-group="new-group"' in response.text
     assert "[data-group]" in styles.text
     assert "--group-hue: var(--hue-fallback);" in styles.text
@@ -526,7 +528,7 @@ async def test_bounded_full_and_fragment_pages_share_ids_order_and_revision(
 
     limit_100 = await server_search_client.get("/?limit=100")
     assert len(_rendered_entry_ids(limit_100.text)) == 65
-    assert "Next page" not in limit_100.text
+    assert "_reader-more" not in limit_100.text
 
     out_of_range = await server_search_client.get(f"/?page=4&revision={revision}")
     assert "This page has no phrases." in out_of_range.text
@@ -548,7 +550,115 @@ async def test_page_size_boundary_controls_next_navigation(
     response = await server_search_client.get("/?limit=30")
 
     assert len(_rendered_entry_ids(response.text)) == 30
-    assert ("Next page" in response.text) is has_next
+    assert ("More phrases" in response.text) is has_next
+
+
+async def test_append_fragment_matches_the_full_page_without_the_root(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    document = _expanded_document(seed_document, 65)
+    revision = await _publish_fixture(database_resources, document, "Append fixture")
+    append_headers = {"HX-Request": "true", "HX-Target": "_reader-more"}
+    section_ids: list[str] = []
+
+    for page in (1, 2, 3):
+        path = f"/?page={page}&limit=30&revision={revision}"
+        full = await server_search_client.get(path)
+        fragment = await server_search_client.get(path, headers=append_headers)
+
+        assert full.status_code == 200
+        assert fragment.status_code == 200
+        _assert_reader_headers(full)
+        _assert_reader_headers(fragment)
+        assert _rendered_entry_ids(fragment.text) == _rendered_entry_ids(full.text)
+        for forbidden in (
+            "<main",
+            # Entry links target the root by id, so only the root element itself
+            # must be absent from an append.
+            'id="_reader-phrasebook-list"',
+            "<template",
+            "<form",
+            "<input",
+            "<script",
+            "_reader-page-status",
+            "<!doctype",
+        ):
+            assert forbidden not in fragment.text
+        assert fragment.text.count('id="_reader-more"') == (1 if page < 3 else 0)
+        if page < 3:
+            next_href = _ReaderLinks(full.text).links["More phrases"]
+            assert parse_qs(urlsplit(next_href).query) == {
+                "page": [str(page + 1)],
+                "limit": ["30"],
+                "revision": [str(revision)],
+            }
+            assert _ReaderLinks(fragment.text).links["More phrases"] == next_href
+            assert (
+                f'<a rel="next" href="{next_href}" hx-get="{next_href}" '
+                'hx-target="#_reader-more" hx-swap="outerHTML"'
+                in unescape(fragment.text)
+            )
+        rendered_sections = re.findall(
+            r'<section class="group" id="([^"]+)"', fragment.text
+        )
+        assert rendered_sections
+        assert all(
+            re.fullmatch(rf"_group-[a-z0-9-]+-{page}-\d+", section_id)
+            for section_id in rendered_sections
+        )
+        section_ids.extend(rendered_sections)
+
+    assert len(section_ids) == len(set(section_ids))
+
+    for headers in (
+        {"HX-Request": "true"},
+        {"HX-Request": "true", "HX-Target": "_reader-phrasebook-list"},
+    ):
+        root = await server_search_client.get(
+            f"/?page=1&limit=30&revision={revision}", headers=headers
+        )
+        assert root.status_code == 200
+        assert "<main" in root.text
+        assert root.text.count('id="_reader-more"') == 1
+
+    beyond_end = await server_search_client.get(
+        f"/?page=4&limit=30&revision={revision}", headers=append_headers
+    )
+    assert beyond_end.status_code == 200
+    assert "This page has no phrases." in beyond_end.text
+    assert "_reader-more" not in beyond_end.text
+
+    await _publish_fixture(database_resources, document, "Advance head")
+    stale = await server_search_client.get(
+        f"/?page=2&limit=30&revision={revision}", headers=append_headers
+    )
+
+    assert stale.status_code == 409
+    _assert_reader_headers(stale)
+    assert stale.text.count('id="_reader-error"') == 1
+    assert "<section" not in stale.text
+
+
+async def test_full_pages_keep_reset_links_above_the_groups_and_more_below(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+
+    first = await server_search_client.get("/?page=1&limit=6")
+    second = await server_search_client.get("/?page=2&limit=6")
+
+    assert '<nav class="pagination"' not in first.text
+    pagination = second.text.index('<nav class="pagination"')
+    assert second.text.index('id="_reader-page-status"') < pagination
+    assert pagination < second.text.index("<section")
+    assert "Previous page" in second.text
+    assert "First page" in second.text
+    assert "Next page" not in second.text
+    assert second.text.index('id="_reader-more"') > second.text.rindex("</section>")
 
 
 async def test_enabled_reader_has_no_js_forms_and_encoded_navigation(
@@ -637,9 +747,9 @@ async def test_ranked_group_runs_preserve_cross_group_order(
         connectors[1].id,
     ]
     assert re.findall(r'<section class="group" id="([^"]+)"', response.text) == [
-        "_group-connectors-1",
-        "_group-reactions-2",
-        "_group-connectors-3",
+        "_group-connectors-1-1",
+        "_group-reactions-1-2",
+        "_group-connectors-1-3",
     ]
 
 
@@ -712,7 +822,7 @@ async def test_enabled_reader_keeps_internal_ids_outside_valid_content_ids(
     )
 
     assert 'id="_reader-phrasebook-list"' in response.text
-    assert 'id="_group-reader-phrasebook-list-1"' in response.text
+    assert 'id="_group-reader-phrasebook-list-1-1"' in response.text
     assert '<article class="entry" id="reader-error"' in response.text
     assert 'id="_reader-error"' not in response.text
 
@@ -766,7 +876,7 @@ async def test_enabled_reader_rejects_malformed_inputs_with_html(
         assert response.status_code == 422
         _assert_reader_headers(response)
         assert response.headers["cache-control"] == "no-store"
-        assert response.headers["vary"] == "HX-Request, X-Asset-Version"
+        assert response.headers["vary"] == "HX-Request, HX-Target, X-Asset-Version"
         assert response.text.count('id="_reader-error"') == 1
         assert 'role="alert"' in response.text
         assert "Check the address or search values" in response.text

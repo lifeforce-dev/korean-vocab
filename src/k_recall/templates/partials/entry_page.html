@@ -1,0 +1,34 @@
+{#
+Context:
+- page: int for this bounded page, used by the empty-state wording.
+- group_runs: list[tuple[GroupSummary, tuple[SearchMatch, ...], str]] in rank order.
+- reference_labels: dict[str, EntryLabel] for references on this page.
+- reference_urls: dict[str, str] for direct reference navigation.
+- emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
+- example_segments: Callable[[str, str, list[str] | None], list[tuple[str, bool]]].
+- next_url: str | None; when set, the "More phrases" link requests that page.
+Rendered by GET / for an HX-Request whose HX-Target is _reader-more;
+included by partials/entry_list.html.
+Do not wrap this body in a container element: htmx replaces
+<div id="_reader-more"> with this response through hx-swap="outerHTML", and a
+wrapper would nest each page inside the previous one.
+#}
+{% from "components/entry.html" import render_entry %}
+{% for group, matches, group_dom_id in group_runs %}
+  <section class="group" id="{{ group_dom_id }}" data-group="{{ group.id }}">
+    <div class="group-head">
+      <h2 class="group-name">{{ group.name }}</h2>
+      <p class="group-description">{{ group.description }}</p>
+    </div>
+    {% for match in matches %}
+      {{ render_entry(match.entry, group, reference_labels, emphasis_segments, example_segments, reference_urls) }}
+    {% endfor %}
+  </section>
+{% else %}
+  <p class="empty">{% if page > 1 %}This page has no phrases.{% else %}No phrases matched.{% endif %}</p>
+{% endfor %}
+{% if next_url %}
+  <div id="_reader-more" class="more">
+    <a rel="next" href="{{ next_url }}" hx-get="{{ next_url }}" hx-target="#_reader-more" hx-swap="outerHTML" hx-trigger="click, reader-more" hx-sync="#_reader-page:abort" hx-indicator="#_reader-more">More phrases</a>
+  </div>
+{% endif %}

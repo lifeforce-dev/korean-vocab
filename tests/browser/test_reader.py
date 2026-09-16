@@ -692,8 +692,6 @@ async def _reader_action(page: Page, action: str) -> None:
         case "refresh":
             await page.locator("#_reader-search").fill("kulonikka")
             await page.get_by_role("button", name="Refresh words").click()
-        case "page":
-            await page.get_by_role("link", name="Next page").click()
         case "target":
             await page.locator("#geureonikka a.entry-link").first.click()
         case "missing":
@@ -763,7 +761,7 @@ async def _assert_reader_page(
     assert parse_qs(address.query, keep_blank_values=True) == parameters
 
 
-@pytest.mark.parametrize("link_kind", ["group", "page", "target"])
+@pytest.mark.parametrize("link_kind", ["group", "target"])
 @pytest.mark.parametrize("click_kind", ["modifier", "middle"])
 async def test_server_modified_links_open_native_pages_and_preserve_reader(
     server_browser_url: str,
@@ -789,8 +787,6 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
         match link_kind:
             case "group":
                 link = page.locator('.chips .chip[data-group="reactions"]')
-            case "page":
-                link = page.get_by_role("link", name="Next page")
             case "target":
                 link = page.locator("#geureonikka a.entry-link").first
             case _:
@@ -826,14 +822,13 @@ async def test_server_modified_links_open_native_pages_and_preserve_reader(
             else:
                 await _assert_reader_page(
                     opened_page,
-                    entry_ids=["maja" if link_kind == "group" else "geuraeseo"],
+                    entry_ids=["maja"],
                     query="",
-                    group="reactions" if link_kind == "group" else "connectors",
-                    page_number=1 if link_kind == "group" else 2,
+                    group="reactions",
+                    page_number=1,
                     limit=1,
                     revision=seeded_revision,
                     has_more=True,
-                    url_revision=seeded_revision if link_kind == "page" else None,
                 )
             assert requests == []
             assert page.url == original_url
@@ -853,12 +848,9 @@ async def test_server_keyboard_pagination_focus_and_history(
     server_browser_url: str, seeded_revision: int, width: int
 ) -> None:
     async with _browser_page(server_browser_url, width=width) as page:
-        await page.goto("/?q=geu&group=connectors&page=1&limit=1")
+        await page.goto("/?q=geu&group=connectors&page=3&limit=1")
         for link_name, page_number, entry_id in (
-            ("Next page", 2, "geuraeseo"),
-            ("Previous page", 1, "geureonikka"),
-            ("Next page", 2, "geuraeseo"),
-            ("Next page", 3, "geureom"),
+            ("Previous page", 2, "geuraeseo"),
             ("First page", 1, "geureonikka"),
         ):
             link = page.get_by_role("link", name=link_name, exact=True)
@@ -884,9 +876,9 @@ async def test_server_keyboard_pagination_focus_and_history(
             )
             await expect(page.locator(".is-highlighted")).to_have_count(0)
         for direction, page_number, entry_id in (
-            ("back", 3, "geureom"),
             ("back", 2, "geuraeseo"),
-            ("forward", 3, "geureom"),
+            ("back", 3, "geureom"),
+            ("forward", 2, "geuraeseo"),
         ):
             if direction == "back":
                 await page.go_back()
@@ -909,11 +901,11 @@ async def test_server_held_page_preserves_input_focus_and_selection(
     server_browser_url: str, seeded_revision: int
 ) -> None:
     async with _browser_page(server_browser_url) as page:
-        await page.goto("/?q=geu&group=connectors&page=1&limit=1")
+        await page.goto("/?q=geu&group=connectors&page=2&limit=1")
         arrived = await hold_reader_responses(page, server_browser_url)
-        next_page = page.get_by_role("link", name="Next page")
-        await next_page.focus()
-        await next_page.press("Enter")
+        previous_page = page.get_by_role("link", name="Previous page")
+        await previous_page.focus()
+        await previous_page.press("Enter")
         response = await asyncio.wait_for(arrived.get(), timeout=5)
         search = page.locator("#_reader-search")
         try:
@@ -926,10 +918,10 @@ async def test_server_held_page_preserves_input_focus_and_selection(
             response.set()
         await _assert_reader_page(
             page,
-            entry_ids=["geuraeseo"],
+            entry_ids=["geureonikka"],
             query="geu",
             group="connectors",
-            page_number=2,
+            page_number=1,
             limit=1,
             revision=seeded_revision,
             has_more=True,
@@ -952,29 +944,29 @@ async def test_server_stale_revision_page_retains_focused_link(
     seeded_revision: int,
 ) -> None:
     async with _browser_page(server_browser_url) as page:
-        await page.goto("/?q=geu&group=connectors&page=1&limit=1")
+        await page.goto("/?q=geu&group=connectors&page=2&limit=1")
         changed = seed_document.model_copy(deep=True)
         changed.entries[0].gloss = "Updated connector"
         changed.entries.append(
             changed.entries[-1].model_copy(deep=True, update={"id": "extra-entry"})
         )
         await _publish_fixture(database_resources, changed, "Stale keyboard page")
-        next_page = page.get_by_role("link", name="Next page")
-        await next_page.focus()
-        await next_page.press("Enter")
+        previous_page = page.get_by_role("link", name="Previous page")
+        await previous_page.focus()
+        await previous_page.press("Enter")
         await expect(page.get_by_role("alert")).to_be_visible()
         await expect(page.locator("#_reader-word-count")).to_have_text("18 words")
         await _assert_reader_page(
             page,
-            entry_ids=["geureonikka"],
+            entry_ids=["geuraeseo"],
             query="geu",
             group="connectors",
-            page_number=1,
+            page_number=2,
             limit=1,
             revision=seeded_revision,
             has_more=True,
         )
-        await expect(next_page).to_be_focused()
+        await expect(previous_page).to_be_focused()
         await expect(page.locator("#_reader-page-status")).not_to_be_focused()
         await expect(page.locator("#_reader-phrasebook-list")).to_have_attribute(
             "aria-busy", "false"
@@ -986,9 +978,6 @@ async def test_server_stale_revision_page_retains_focused_link(
     [
         ("search", "target"),
         ("refresh", "search"),
-        ("page", "refresh"),
-        ("target", "page"),
-        ("page", "search"),
         ("refresh", "target"),
         ("missing", "search"),
     ],
@@ -1031,13 +1020,13 @@ async def test_server_reverse_responses_cannot_overwrite_a_newer_intent(
         else:
             await _assert_reader_page(
                 page,
-                entry_ids=["geuraeseo" if newer == "page" else "geureonikka"],
-                query={"search": "exactly", "refresh": "kulonikka", "page": ""}[newer],
+                entry_ids=["geureonikka"],
+                query={"search": "exactly", "refresh": "kulonikka"}[newer],
                 group="connectors",
-                page_number=2 if newer == "page" else 1,
+                page_number=1,
                 limit=1,
                 revision=seeded_revision,
-                has_more=newer == "page",
+                has_more=False,
             )
         accepted_html = await result.inner_html()
         accepted_controls = await page.locator(".bar").inner_html()

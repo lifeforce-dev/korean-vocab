@@ -460,6 +460,7 @@ a:focus-visible,
 }
 
 .pagination,
+.more,
 .reader-navigation {
   display: flex;
   flex-wrap: wrap;

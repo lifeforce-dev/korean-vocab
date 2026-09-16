@@ -8,7 +8,8 @@ Context:
 - group_runs: list[tuple[GroupSummary, tuple[SearchMatch, ...], str]] in rank order.
 - reference_labels: dict[str, EntryLabel] for references on this page.
 - reference_urls: dict[str, str] for direct reference navigation.
-- previous_url, next_url: str | None for normal page navigation.
+- previous_url: str | None for the Previous page link.
+- next_url: str | None, read by partials/entry_page.html for the "More phrases" link.
 - first_page_url: str for an out-of-range reset.
 - emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
 - example_segments: Callable[[str, str, list[str] | None], list[tuple[str, bool]]].
@@ -19,12 +20,10 @@ Context:
   #_reader-word-count and leaves the previous number when it is missing.
 Rendered by GET / as the bounded result partial or inside the full page.
 #}
-{% from "components/entry.html" import render_entry %}
 {% from "components/reader_controls.html" import request_attributes, group_links, word_count %}
 <main
   id="_reader-phrasebook-list"
   class="list"
-  aria-live="polite"
   data-revision="{{ revision }}"
   data-query="{{ q }}"
   data-group="{{ selected_group or '' }}"
@@ -35,22 +34,11 @@ Rendered by GET / as the bounded result partial or inside the full page.
   <template data-reader-groups>{{ group_links(groups, group_urls, selected_group) }}</template>
   <template data-reader-word-count>{{ word_count(entry_count) }}</template>
   <p id="_reader-page-status" class="page-status" tabindex="-1">Page {{ page }}</p>
-  {% for group, matches, group_dom_id in group_runs %}
-    <section class="group" id="{{ group_dom_id }}" data-group="{{ group.id }}">
-      <div class="group-head">
-        <h2 class="group-name">{{ group.name }}</h2>
-        <p class="group-description">{{ group.description }}</p>
-      </div>
-      {% for match in matches %}
-        {{ render_entry(match.entry, group, reference_labels, emphasis_segments, example_segments, reference_urls) }}
-      {% endfor %}
-    </section>
-  {% else %}
-    <p class="empty">{% if page > 1 %}This page has no phrases.{% else %}No phrases matched.{% endif %}</p>
-  {% endfor %}
-  <nav class="pagination" aria-label="Result pages">
-    {% if previous_url %}<a rel="prev" href="{{ previous_url }}" {{ request_attributes(previous_url) }}>Previous page</a>{% endif %}
-    {% if page > 1 %}<a href="{{ first_page_url }}" {{ request_attributes(first_page_url) }}>First page</a>{% endif %}
-    {% if next_url %}<a rel="next" href="{{ next_url }}" {{ request_attributes(next_url) }}>Next page</a>{% endif %}
-  </nav>
+  {% if page > 1 %}
+    <nav class="pagination" aria-label="Result pages">
+      {% if previous_url %}<a rel="prev" href="{{ previous_url }}" {{ request_attributes(previous_url) }}>Previous page</a>{% endif %}
+      <a href="{{ first_page_url }}" {{ request_attributes(first_page_url) }}>First page</a>
+    </nav>
+  {% endif %}
+  {% include "partials/entry_page.html" %}
 </main>
