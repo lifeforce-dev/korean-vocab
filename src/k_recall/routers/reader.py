@@ -236,6 +236,7 @@ def _page_context(request: Request, page: SearchPage) -> dict[str, object]:
         "limit": page.limit,
         "has_more": page.has_more,
         "groups": page.groups,
+        "entry_count": page.entry_count,
         "group_runs": group_match_runs(page.groups, page.matches),
         "reference_labels": reference_labels,
         "reference_urls": _reference_urls(request, page.revision, reference_labels),
@@ -294,6 +295,7 @@ def _target_context(request: Request, target: SearchTarget) -> dict[str, object]
     return {
         "revision": target.revision,
         "target_detail": detail,
+        "entry_count": target.entry_count,
         "reference_labels": reference_labels,
         "reference_urls": _reference_urls(request, target.revision, reference_labels),
         "browse_url": _reader_url(request, revision=target.revision),

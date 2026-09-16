@@ -13,10 +13,14 @@ Context:
 - emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
 - example_segments: Callable[[str, str, list[str] | None], list[tuple[str, bool]]].
 - groups and group_urls: bounded current groups and their navigation URLs.
+- entry_count: int for the pinned revision's entry total. Every fragment
+  swapped into #_reader-phrasebook-list must carry
+  <template data-reader-word-count>; app.js clones it into
+  #_reader-word-count and leaves the previous number when it is missing.
 Rendered by GET / as the bounded result partial or inside the full page.
 #}
 {% from "components/entry.html" import render_entry %}
-{% from "components/reader_controls.html" import request_attributes, group_links %}
+{% from "components/reader_controls.html" import request_attributes, group_links, word_count %}
 <main
   id="_reader-phrasebook-list"
   class="list"
@@ -29,6 +33,7 @@ Rendered by GET / as the bounded result partial or inside the full page.
   data-has-more="{{ 'true' if has_more else 'false' }}"
 >
   <template data-reader-groups>{{ group_links(groups, group_urls, selected_group) }}</template>
+  <template data-reader-word-count>{{ word_count(entry_count) }}</template>
   <p id="_reader-page-status" class="page-status" tabindex="-1">Page {{ page }}</p>
   {% for group, matches, group_dom_id in group_runs %}
     <section class="group" id="{{ group_dom_id }}" data-group="{{ group.id }}">

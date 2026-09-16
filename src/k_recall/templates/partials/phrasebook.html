@@ -6,10 +6,11 @@ Context:
 - limit: int for the page size.
 - groups: tuple[GroupSummary, ...] for bounded filter controls.
 - group_urls: dict[str, str] for normal group navigation.
+- entry_count: int for the pinned revision's entry total.
 - Remaining entry_list.html context variables for the initial result page.
 Rendered by GET / for full bounded navigation.
 #}
-{% from "components/reader_controls.html" import request_attributes, group_links %}
+{% from "components/reader_controls.html" import request_attributes, group_links, word_count %}
 <div id="_reader-phrasebook" class="phrasebook" data-revision="{{ revision }}" data-reader-url="{{ url_for('reader').path }}" data-entry-url="{{ url_for('reader_entry', entry_id='_id_').path }}">
   <header class="bar">
     <div class="bar-inner">
@@ -37,7 +38,10 @@ Rendered by GET / for full bounded navigation.
       <nav id="_reader-chips" class="chips" aria-label="Filter by group">
         {{ group_links(groups, group_urls, selected_group) }}
       </nav>
-      <p id="_reader-refresh-status" class="refresh-status" role="status" aria-live="polite"><span id="_reader-pending" class="pending"><span class="pending-spinner" aria-hidden="true"></span><span class="pending-label">Loading phrases...</span></span></p>
+      <div class="status-row">
+        <p id="_reader-refresh-status" class="refresh-status" role="status" aria-live="polite"><span id="_reader-pending" class="pending"><span class="pending-spinner" aria-hidden="true"></span><span class="pending-label">Loading phrases...</span></span></p>
+        <p id="_reader-word-count" class="word-count">{{ word_count(entry_count) }}</p>
+      </div>
     </div>
   </header>
   {% include "partials/entry_list.html" %}

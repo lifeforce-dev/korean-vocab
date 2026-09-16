@@ -7,10 +7,16 @@ Context:
 - browse_url: str for normal return navigation.
 - emphasis_segments: Callable[[str], list[tuple[str, bool]]] for emphasis.
 - example_segments: Callable[[str, str, list[str] | None], list[tuple[str, bool]]].
+- entry_count: int for the pinned revision's entry total. Every fragment
+  swapped into #_reader-phrasebook-list must carry
+  <template data-reader-word-count>; app.js clones it into
+  #_reader-word-count and leaves the previous number when it is missing.
 Rendered by GET /entries/{entry_id} as a direct result or inside the full page.
 #}
 {% from "components/entry.html" import render_entry %}
+{% from "components/reader_controls.html" import word_count %}
 <main id="_reader-phrasebook-list" class="list target-detail" aria-live="polite" data-revision="{{ revision }}" data-target-id="{{ target_detail.entry.id }}" data-reader-url="{{ url_for('reader').path }}" data-entry-url="{{ url_for('reader_entry', entry_id='_id_').path }}">
+  <template data-reader-word-count>{{ word_count(entry_count) }}</template>
   <nav class="reader-navigation" aria-label="Phrasebook navigation">
     <a href="{{ browse_url }}">Browse all phrases</a>
   </nav>

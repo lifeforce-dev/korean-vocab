@@ -162,6 +162,8 @@ function updateControls(root) {
   if (focusedGroup) {
     [...chips.children].find((chip) => chip.dataset.group === focusedGroup)?.focus({ preventScroll: true });
   }
+  const wordCount = root.querySelector("template[data-reader-word-count]");
+  if (wordCount) document.querySelector("#_reader-word-count").replaceChildren(wordCount.content.cloneNode(true));
   measureBar();
 }
 

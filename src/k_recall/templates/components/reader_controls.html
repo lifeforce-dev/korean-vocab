@@ -7,3 +7,7 @@ hx-get="{{ url }}" hx-target="#_reader-phrasebook-list" hx-swap="outerHTML swap:
     <a class="chip" href="{{ group_urls[group.id] }}" data-group="{{ group.id }}" {{ request_attributes(group_urls[group.id]) }}{% if group.id == selected_group %} aria-current="page"{% endif %}>{{ group.name }}</a>
   {% endfor %}
 {%- endmacro %}
+
+{% macro word_count(entry_count) -%}
+<span class="word-count-number">{{ entry_count }}</span> {{ "word" if entry_count == 1 else "words" }}
+{%- endmacro %}

@@ -964,3 +964,80 @@ async def test_stale_page_and_target_errors_offer_safe_refresh_actions(
     assert _ReaderLinks(stale_target.text).links["Retry phrase"] == (
         "/entries/geureonikka#geureonikka"
     )
+
+
+async def test_word_count_follows_the_published_revision_in_every_reader_view(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    await seed_initial_corpus(database_resources.session_factory, seed_document)
+
+    full = await server_search_client.get("/")
+    fragment = await server_search_client.get("/", headers={"HX-Request": "true"})
+    target = await server_search_client.get(
+        "/entries/maja", headers={"HX-Request": "true"}
+    )
+    filtered = await server_search_client.get("/?q=maja")
+
+    assert (
+        '<p id="_reader-word-count" class="word-count">'
+        '<span class="word-count-number">18</span> words</p>' in full.text
+    )
+    for fragment_response in (fragment, target):
+        assert (
+            "<template data-reader-word-count>"
+            '<span class="word-count-number">18</span> words</template>'
+            in fragment_response.text
+        )
+    assert len(_rendered_entry_ids(filtered.text)) == 1
+    assert '<span class="word-count-number">18</span> words' in filtered.text
+
+    grown = seed_document.model_copy(deep=True)
+    grown.entries.append(
+        grown.entries[-1].model_copy(deep=True, update={"id": "extra-entry"})
+    )
+    await _publish_fixture(database_resources, grown, "Nineteenth entry")
+    refreshed = await server_search_client.get("/?refresh=true")
+
+    assert '<span class="word-count-number">19</span> words' in refreshed.text
+
+    await _publish_fixture(
+        database_resources, _single_entry_document(seed_document), "One entry only"
+    )
+    singular = await server_search_client.get("/")
+
+    assert len(_rendered_entry_ids(singular.text)) == 1
+    assert '<span class="word-count-number">1</span> word</p>' in singular.text
+
+
+def _single_entry_document(seed_document: CorpusDocument) -> CorpusDocument:
+    """Clear notes.related and notes.confusable, which marks them set, so the
+    dump must exclude None values or CorpusDocument rejects the stored corpus.
+    """
+    single = seed_document.model_copy(deep=True)
+    single.entries = single.entries[:1]
+    single.entries[0].notes.related = None
+    single.entries[0].notes.confusable = None
+    return CorpusDocument.model_validate(
+        single.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+    )
+
+
+async def test_word_count_reports_the_corpus_total_not_the_rendered_page(
+    server_search_client: AsyncClient,
+    database_resources: DatabaseResources,
+    seed_document: CorpusDocument,
+) -> None:
+    document = _expanded_document(seed_document, 65)
+    await _publish_fixture(database_resources, document, "Word count paging fixture")
+
+    whole = await server_search_client.get("/?limit=100")
+    second_page = await server_search_client.get("/?page=2&limit=30")
+    grouped = await server_search_client.get("/?group=reactions")
+
+    assert len(_rendered_entry_ids(whole.text)) == 65
+    assert len(_rendered_entry_ids(second_page.text)) == 30
+    assert len(_rendered_entry_ids(grouped.text)) == 3
+    for response in (whole, second_page, grouped):
+        assert '<span class="word-count-number">65</span> words' in response.text

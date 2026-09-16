@@ -225,23 +225,30 @@ a:focus-visible,
   color: var(--color-accent);
 }
 
-.chip-count {
-  color: var(--color-ink-soft);
-}
-
-.chip[aria-pressed="true"] .chip-count {
-  color: inherit;
-}
-
-/* Keeps one text line of height at all times so showing the spinner cannot
-   change the sticky bar height and push the entry list down. */
 .refresh-status {
   display: flex;
   align-items: center;
-  min-height: 1.5em;
   margin: 0;
   color: var(--color-accent);
   font-size: var(--size-small);
+}
+
+/* Reserves one small-text line so the spinner and the count cannot change
+   the sticky bar height and push the entry list down. */
+.status-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: calc(1.5 * var(--size-small));
+}
+
+.word-count {
+  align-self: center;
+  margin: 0;
+  color: var(--color-ink-soft);
+  font-size: var(--size-small);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* Toggling display would restart the spin on every request, so visibility and

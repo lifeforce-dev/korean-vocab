@@ -13,7 +13,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import uvicorn
-from playwright.async_api import Locator, Page, Route, async_playwright, expect
+from playwright.async_api import (
+    FloatRect,
+    Locator,
+    Page,
+    Route,
+    async_playwright,
+    expect,
+)
 
 from k_recall.config import Settings
 from k_recall.database import DatabaseResources
@@ -211,6 +218,49 @@ async def test_server_keyboard_focus_indicators_are_visible(
             page.locator("#geureonikka a.entry-link").first,
         ):
             await _assert_keyboard_focus_visible(page, target)
+
+
+def _boxes_overlap(first: FloatRect, second: FloatRect) -> bool:
+    return (
+        first["x"] < second["x"] + second["width"]
+        and second["x"] < first["x"] + first["width"]
+        and first["y"] < second["y"] + second["height"]
+        and second["y"] < first["y"] + first["height"]
+    )
+
+
+@pytest.mark.parametrize("width", (1200, 380))
+async def test_server_word_count_shares_the_status_row_without_growing_the_bar(
+    server_browser_url: str,
+    seeded_revision: int,
+    width: int,
+) -> None:
+    async with _browser_page(server_browser_url, width=width) as page:
+        await page.goto("/")
+        word_count = page.locator("#_reader-word-count")
+        await expect(word_count).to_be_visible()
+        await expect(word_count).to_have_text("18 words")
+        count_box = await word_count.bounding_box()
+        pending_box = await page.locator("#_reader-pending").bounding_box()
+        row_box = await page.locator(".status-row").bounding_box()
+        status_box = await page.locator("#_reader-refresh-status").bounding_box()
+        assert count_box is not None
+        assert pending_box is not None
+        assert row_box is not None
+        assert status_box is not None
+        assert not _boxes_overlap(count_box, pending_box)
+        assert row_box["height"] == status_box["height"]
+
+        measure_bar = "document.querySelector('.bar').offsetHeight"
+        shown_height = await page.evaluate(measure_bar)
+        await word_count.evaluate(
+            "element => element.style.setProperty('display', 'none')"
+        )
+        hidden_height = await page.evaluate(measure_bar)
+        await word_count.evaluate("element => element.style.removeProperty('display')")
+
+        assert hidden_height == shown_height
+        await expect(word_count).to_be_visible()
 
 
 @pytest.mark.parametrize("width", (1200, 380))
@@ -429,13 +479,16 @@ async def test_server_failures_retain_content_and_refresh_updates_removed_groups
         await page.goto("/?q=exactly&group=reactions&limit=1")
         search = page.locator("#_reader-search")
         result = page.locator("#_reader-phrasebook-list")
+        word_count = page.locator("#_reader-word-count")
         previous_url = page.url
+        await expect(word_count).to_have_text("18 words")
         await page.context.set_offline(True)
         await search.fill("bekjae")
         await expect(page.get_by_role("alert")).to_contain_text("Request failed")
         await expect(page.locator("#maja")).to_be_visible()
         await expect(result).to_have_attribute("data-revision", str(initial.revision))
         await expect(result).to_have_attribute("aria-busy", "false")
+        await expect(word_count).to_have_text("18 words")
         assert page.url == previous_url
         await page.context.set_offline(False)
         await page.get_by_role("link", name="Retry request").click()
@@ -490,9 +543,11 @@ async def test_server_failures_retain_content_and_refresh_updates_removed_groups
         await expect(
             page.locator('.chips .chip[aria-current="page"]')
         ).to_have_attribute("data-group", "reactions")
+        await expect(word_count).to_have_text("18 words")
         await page.get_by_role("button", name="Refresh words").click()
         await expect(result).to_have_attribute("data-revision", str(revision))
         await expect(result).to_have_attribute("data-group", "")
+        await expect(word_count).to_have_text("15 words")
         await expect(search).to_have_value("exactly")
         await expect(
             page.locator('.chips .chip[data-group="reactions"]')
@@ -900,11 +955,15 @@ async def test_server_stale_revision_page_retains_focused_link(
         await page.goto("/?q=geu&group=connectors&page=1&limit=1")
         changed = seed_document.model_copy(deep=True)
         changed.entries[0].gloss = "Updated connector"
+        changed.entries.append(
+            changed.entries[-1].model_copy(deep=True, update={"id": "extra-entry"})
+        )
         await _publish_fixture(database_resources, changed, "Stale keyboard page")
         next_page = page.get_by_role("link", name="Next page")
         await next_page.focus()
         await next_page.press("Enter")
         await expect(page.get_by_role("alert")).to_be_visible()
+        await expect(page.locator("#_reader-word-count")).to_have_text("18 words")
         await _assert_reader_page(
             page,
             entry_ids=["geureonikka"],
